@@ -13,11 +13,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newFakeDynamicClient(objects ...runtime.Object) *dynamicfake.FakeDynamicClient {
@@ -25,8 +27,11 @@ func newFakeDynamicClient(objects ...runtime.Object) *dynamicfake.FakeDynamicCli
 	gvrToListKind := map[schema.GroupVersionResource]string{
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusers"}:                   "KrknUserList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusergroups"}:              "KrknUserGroupList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkncategories"}:              "KrknCategoryList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargets"}:         "KrknOperatorTargetList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargetproviders"}: "KrknOperatorTargetProviderList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknscenarioruns"}:            "KrknScenarioRunList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkngraphruns"}:               "KrknGraphRunList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknfiletypes"}:               "KrknFileTypeList",
 		{Group: "", Version: "v1", Resource: "secrets"}:                                              "SecretList",
 		{Group: "", Version: "v1", Resource: "configmaps"}:                                           "ConfigMapList",
@@ -81,14 +86,17 @@ func makeUnstructured(apiVersion, kind, name, namespace string, extra map[string
 
 func TestStripMetadata(t *testing.T) {
 	obj := makeUnstructured("v1", "Secret", "test", "ns", nil)
+	meta := obj.Object["metadata"].(map[string]interface{})
+	meta["ownerReferences"] = []interface{}{map[string]interface{}{"name": "source-owner", "uid": "source-uid"}}
 	StripMetadata(obj.Object)
 
-	meta := obj.Object["metadata"].(map[string]interface{})
+	meta = obj.Object["metadata"].(map[string]interface{})
 	assert.Nil(t, meta["resourceVersion"])
 	assert.Nil(t, meta["uid"])
 	assert.Nil(t, meta["creationTimestamp"])
 	assert.Nil(t, meta["generation"])
 	assert.Nil(t, meta["managedFields"])
+	assert.Nil(t, meta["ownerReferences"])
 	assert.Equal(t, "ns", meta["namespace"])
 
 	annotations := meta["annotations"].(map[string]interface{})
@@ -162,14 +170,46 @@ func TestCreateBackup_RejectsEmptyNamespace(t *testing.T) {
 	assert.EqualError(t, err, "namespace must not be empty")
 }
 
+func TestCreateBackupRequiresPassphraseUnlessExplicitOptOut(t *testing.T) {
+	user := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "testuser", "test-ns", nil)
+	outputDir := t.TempDir()
+
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(user), BackupConfig{
+		Namespace: "test-ns",
+		OutputDir: outputDir,
+	})
+	assert.ErrorContains(t, err, "backup encryption passphrase is required")
+	assert.Empty(t, archivePath)
+
+	archivePath, err = CreateBackup(context.Background(), newFakeDynamicClient(user), BackupConfig{
+		Namespace:        "test-ns",
+		OutputDir:        outputDir,
+		AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, archivePath)
+}
+
+func TestCreateBackupRejectsWhitespacePassphraseEvenWithOptOut(t *testing.T) {
+	user := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "testuser", "test-ns", nil)
+	_, err := CreateBackup(context.Background(), newFakeDynamicClient(user), BackupConfig{
+		Namespace:        "test-ns",
+		OutputDir:        t.TempDir(),
+		Passphrase:       "   ",
+		AllowUnencrypted: true,
+	})
+	assert.ErrorContains(t, err, "invalid backup passphrase")
+}
+
 func TestBackup_CreatesArchive(t *testing.T) {
 	user := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "testuser", "test-ns", nil)
 	dynClient := newFakeDynamicClient(user)
 
 	outputDir := t.TempDir()
 	archivePath, err := CreateBackup(context.Background(), dynClient, BackupConfig{
-		Namespace: "test-ns",
-		OutputDir: outputDir,
+		Namespace:        "test-ns",
+		OutputDir:        outputDir,
+		AllowUnencrypted: true,
 	})
 	assert.Nil(t, err)
 	assert.NotEmpty(t, archivePath)
@@ -182,16 +222,306 @@ func TestBackup_CreatesArchive(t *testing.T) {
 	assert.False(t, containsArchivePath(files, "krkn-operator-jwt"))
 }
 
-func TestBackupCompatibilityWrapper(t *testing.T) {
+func TestEncryptedBackupRoundTrip(t *testing.T) {
 	user := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "testuser", "test-ns", nil)
-	archivePath, err := Backup(context.Background(), newFakeDynamicClient(user), nil, "test-ns", t.TempDir())
+	outputDir := t.TempDir()
+
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(user), BackupConfig{
+		Namespace:  "test-ns",
+		OutputDir:  outputDir,
+		BackupName: "encrypted-backup",
+		Passphrase: "test-passphrase",
+	})
 	assert.NoError(t, err)
-	assert.FileExists(t, archivePath)
+	assert.Equal(t, filepath.Join(outputDir, "encrypted-backup.tar.gz.enc"), archivePath)
+	assert.True(t, IsEncryptedArchive(archivePath))
+	assert.NoFileExists(t, filepath.Join(outputDir, "encrypted-backup.tar.gz"))
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:  "restore-ns",
+		BackupPath: archivePath,
+		Passphrase: "test-passphrase",
+	}))
+
+	_, err = dynClient.Resource(schema.GroupVersionResource{
+		Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusers",
+	}).Namespace("restore-ns").Get(context.Background(), "testuser", metav1.GetOptions{})
+	assert.NoError(t, err)
 }
 
-func TestBackupCompatibilityWrapperPropagatesValidationErrors(t *testing.T) {
-	_, err := Backup(context.Background(), newFakeDynamicClient(), nil, "", t.TempDir())
-	assert.EqualError(t, err, "namespace must not be empty")
+func TestBackupAndRestoreCategories(t *testing.T) {
+	const namespace = "test-ns"
+	category := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknCategory", "database", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "database", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"categories.krkn.krkn-chaos.dev/available-to-all": "true",
+			},
+			"annotations": map[string]interface{}{
+				"categories.krkn.krkn-chaos.dev/created-by": "user-1",
+			},
+		},
+		"spec": map[string]interface{}{"color": "#FF5733"},
+	})
+
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(category), BackupConfig{
+		Namespace:        namespace,
+		OutputDir:        t.TempDir(),
+		AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+	items := readArchiveList(t, archivePath, "krkncategory.json")
+	assert.Len(t, items, 1)
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+
+	restored, err := dynClient.Resource(schema.GroupVersionResource{
+		Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkncategories",
+	}).Namespace("restore-ns").Get(context.Background(), "database", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "#FF5733", restored.Object["spec"].(map[string]interface{})["color"])
+	assert.Equal(t, "true", restored.GetLabels()["categories.krkn.krkn-chaos.dev/available-to-all"])
+	assert.Equal(t, "user-1", restored.GetAnnotations()["categories.krkn.krkn-chaos.dev/created-by"])
+}
+
+func TestBackupIncludesCloudCredentialsAndWorkflows(t *testing.T) {
+	namespace := "test-ns"
+	cloudCredentials := makeUnstructured("v1", "Secret", "aws-creds", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "aws-creds", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/name": "krkn-operator", "app.kubernetes.io/component": "cloud-credential",
+			},
+		},
+		"data": map[string]interface{}{"access-key": "test-secret"},
+	})
+	workflow := makeUnstructured("v1", "ConfigMap", "workflow-one", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "workflow-one", "namespace": namespace,
+			"labels": map[string]interface{}{"files.krkn.krkn-chaos.dev/file-purpose": "workflow-template"},
+		},
+		"data": map[string]interface{}{"workflow.json": "{\"nodes\": []}"},
+	})
+	report := makeUnstructured("v1", "ConfigMap", "krkn-report-run-one", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "krkn-report-run-one", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"app": "krkn-operator", "component": "reports", "krkn-scenario-run": "run-one",
+			},
+		},
+		"data":       map[string]interface{}{"summary.html": "<html>report</html>"},
+		"binaryData": map[string]interface{}{"summary.pdf": "cGRm"},
+	})
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(cloudCredentials, workflow, report), BackupConfig{
+		Namespace: namespace, OutputDir: t.TempDir(), AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+	files := listTarGzFiles(t, archivePath)
+	assert.True(t, containsArchivePath(files, "cloud-credential-secrets.json"))
+	assert.True(t, containsArchivePath(files, "workflow-configmaps.json"))
+	assert.True(t, containsArchivePath(files, "report-configmaps.json"))
+}
+
+func TestBackupAndRestoreOIDCProviderAndBlockSecrets(t *testing.T) {
+	const namespace = "test-ns"
+	provider := makeUnstructured("v1", "Secret", "krkn-identity-provider-corp", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "krkn-identity-provider-corp", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"krkn.krkn-chaos.dev/identity-provider": "true",
+				"app.kubernetes.io/name":                "krkn-operator",
+			},
+		},
+		"data": map[string]interface{}{"clientSecret": "dGVzdC1vbmx5LXNlY3JldA=="},
+	})
+	block := makeUnstructured("v1", "Secret", "krkn-oidc-block-abc", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "krkn-oidc-block-abc", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"krkn.krkn-chaos.dev/oidc-block": "true",
+				"app.kubernetes.io/name":         "krkn-operator",
+			},
+		},
+		"data": map[string]interface{}{"subject": "YmxvY2tlZC1zdWJqZWN0"},
+	})
+
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(provider, block), BackupConfig{
+		Namespace: namespace, OutputDir: t.TempDir(), BackupName: "oidc-settings", AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+	files := listTarGzFiles(t, archivePath)
+	assert.True(t, containsArchivePath(files, "identity-provider-secrets.json"))
+	assert.True(t, containsArchivePath(files, "oidc-block-secrets.json"))
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	restored, err := dynClient.Resource(secretGVR).Namespace("restore-ns").Get(context.Background(), "krkn-identity-provider-corp", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "dGVzdC1vbmx5LXNlY3JldA==", restored.Object["data"].(map[string]interface{})["clientSecret"])
+
+	restored, err = dynClient.Resource(secretGVR).Namespace("restore-ns").Get(context.Background(), "krkn-oidc-block-abc", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "YmxvY2tlZC1zdWJqZWN0", restored.Object["data"].(map[string]interface{})["subject"])
+}
+
+func TestBackupIncludesOnlyCompletedRunHistory(t *testing.T) {
+	const namespace = "test-ns"
+	succeededScenario := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "scenario-succeeded", namespace, map[string]interface{}{
+		"status": map[string]interface{}{
+			"phase":            "Succeeded",
+			"clusterJobs":      []interface{}{map[string]interface{}{"phase": "Succeeded"}},
+			"resiliencyScores": []interface{}{map[string]interface{}{"calculated": float64(91.5)}},
+		},
+	})
+	runningScenario := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "scenario-running", namespace, map[string]interface{}{
+		"status": map[string]interface{}{"phase": "Running"},
+	})
+	completedGraph := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknGraphRun", "graph-completed", namespace, map[string]interface{}{
+		"status": map[string]interface{}{
+			"phase":            "Completed",
+			"startTime":        "2026-10-16T12:00:00Z",
+			"completionTime":   "2026-10-16T12:30:00Z",
+			"nodeStatuses":     []interface{}{map[string]interface{}{"nodeId": "node-a", "phase": "Completed"}},
+			"resiliencyScores": []interface{}{map[string]interface{}{"calculated": float64(88.0)}},
+		},
+	})
+	runningGraph := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknGraphRun", "graph-running", namespace, map[string]interface{}{
+		"status": map[string]interface{}{"phase": "Running"},
+	})
+
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(
+		succeededScenario, runningScenario, completedGraph, runningGraph,
+	), BackupConfig{Namespace: namespace, OutputDir: t.TempDir(), AllowUnencrypted: true})
+	assert.NoError(t, err)
+
+	scenarioList := readArchiveList(t, archivePath, "krknscenariorun.json")
+	assert.Len(t, scenarioList, 1)
+	assert.Equal(t, "scenario-succeeded", scenarioList[0].(map[string]interface{})["metadata"].(map[string]interface{})["name"])
+	assert.Equal(t, "Succeeded", scenarioList[0].(map[string]interface{})["status"].(map[string]interface{})["phase"])
+	assert.NotNil(t, scenarioList[0].(map[string]interface{})["status"].(map[string]interface{})["resiliencyScores"])
+
+	graphList := readArchiveList(t, archivePath, "krkngraphrun.json")
+	assert.Len(t, graphList, 1)
+	assert.Equal(t, "graph-completed", graphList[0].(map[string]interface{})["metadata"].(map[string]interface{})["name"])
+	assert.Equal(t, "Completed", graphList[0].(map[string]interface{})["status"].(map[string]interface{})["phase"])
+	assert.NotNil(t, graphList[0].(map[string]interface{})["status"].(map[string]interface{})["nodeStatuses"])
+}
+
+func TestRestoreCompletedRunHistoryPreservesStatus(t *testing.T) {
+	const namespace = "test-ns"
+	scenario := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "scenario-succeeded", namespace, map[string]interface{}{
+		"status": map[string]interface{}{
+			"phase":            "PartiallyFailed",
+			"resiliencyScores": []interface{}{map[string]interface{}{"calculated": float64(72.5)}},
+		},
+	})
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(scenario), BackupConfig{
+		Namespace:        namespace,
+		OutputDir:        t.TempDir(),
+		AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+
+	resource, err := dynClient.Resource(schema.GroupVersionResource{
+		Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknscenarioruns",
+	}).Namespace("restore-ns").Get(context.Background(), "scenario-succeeded", metav1.GetOptions{})
+	assert.NoError(t, err)
+	status, found, err := unstructured.NestedMap(resource.Object, "status")
+	assert.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, "PartiallyFailed", status["phase"])
+	assert.NotNil(t, status["resiliencyScores"])
+	assert.Equal(t, "true", resource.GetAnnotations()[HistoryOnlyAnnotation])
+}
+
+func TestRestoreCompletedRunHistoryRetriesStatusConflict(t *testing.T) {
+	const namespace = "test-ns"
+	scenario := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "scenario-succeeded", namespace, map[string]interface{}{
+		"status": map[string]interface{}{"phase": "Succeeded"},
+	})
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(scenario), BackupConfig{
+		Namespace:        namespace,
+		OutputDir:        t.TempDir(),
+		AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+
+	dynClient := newFakeDynamicClient()
+	statusUpdates := 0
+	dynClient.PrependReactor("update", "krknscenarioruns", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "status" {
+			statusUpdates++
+			if statusUpdates == 1 {
+				return true, nil, apierrors.NewConflict(
+					schema.GroupResource{Group: "krkn.krkn-chaos.dev", Resource: "krknscenarioruns"},
+					"scenario-succeeded", fmt.Errorf("simulated concurrent update"),
+				)
+			}
+		}
+		return false, nil, nil
+	})
+
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+	assert.GreaterOrEqual(t, statusUpdates, 2)
+}
+
+func TestRestoreReportConfigMap(t *testing.T) {
+	const namespace = "test-ns"
+	report := makeUnstructured("v1", "ConfigMap", "krkn-report-run-one", namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name": "krkn-report-run-one", "namespace": namespace,
+			"labels": map[string]interface{}{
+				"app": "krkn-operator", "component": "reports", "krkn-scenario-run": "run-one",
+			},
+			"ownerReferences": []interface{}{map[string]interface{}{"name": "source-run", "uid": "source-uid"}},
+		},
+		"data":       map[string]interface{}{"summary.html": "<html>report</html>"},
+		"binaryData": map[string]interface{}{"summary.pdf": "cGRm"},
+	})
+	archivePath, err := CreateBackup(context.Background(), newFakeDynamicClient(report), BackupConfig{
+		Namespace:        namespace,
+		OutputDir:        t.TempDir(),
+		AllowUnencrypted: true,
+	})
+	assert.NoError(t, err)
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+
+	restored, err := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace("restore-ns").Get(context.Background(), "krkn-report-run-one", metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, "<html>report</html>", restored.Object["data"].(map[string]interface{})["summary.html"])
+	assert.Equal(t, "cGRm", restored.Object["binaryData"].(map[string]interface{})["summary.pdf"])
+	assert.Empty(t, restored.GetOwnerReferences())
 }
 
 func TestBackup_SkipsEmptyResources(t *testing.T) {
@@ -199,8 +529,9 @@ func TestBackup_SkipsEmptyResources(t *testing.T) {
 
 	outputDir := t.TempDir()
 	_, err := CreateBackup(context.Background(), dynClient, BackupConfig{
-		Namespace: "empty-ns",
-		OutputDir: outputDir,
+		Namespace:        "empty-ns",
+		OutputDir:        outputDir,
+		AllowUnencrypted: true,
 	})
 	assert.NotNil(t, err)
 	assert.Contains(t, err.Error(), "no resources were backed up")
@@ -215,14 +546,40 @@ func TestBackup_DoesNotOverwriteExistingArchive(t *testing.T) {
 	assert.NoError(t, os.WriteFile(existingPath, []byte("original"), 0600))
 
 	_, err := CreateBackup(context.Background(), dynClient, BackupConfig{
-		Namespace:  "test-ns",
-		OutputDir:  outputDir,
-		BackupName: backupName,
+		Namespace:        "test-ns",
+		OutputDir:        outputDir,
+		BackupName:       backupName,
+		AllowUnencrypted: true,
 	})
 	assert.Error(t, err)
 	data, readErr := os.ReadFile(existingPath)
 	assert.NoError(t, readErr)
 	assert.Equal(t, []byte("original"), data)
+}
+
+func TestBackup_EncryptionFailureRemovesPlaintextArchive(t *testing.T) {
+	user := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "testuser", "test-ns", nil)
+	dynClient := newFakeDynamicClient(user)
+	outputDir := t.TempDir()
+	backupName := "backup.tar.gz"
+	plainPath := filepath.Join(outputDir, backupName)
+	encPath := plainPath + encryptedSuffix
+
+	// EncryptFile uses O_EXCL. Pre-creating the destination deterministically
+	// forces encryption to fail after the plaintext archive has been created.
+	assert.NoError(t, os.WriteFile(encPath, []byte("existing encrypted backup"), 0600))
+
+	archivePath, err := CreateBackup(context.Background(), dynClient, BackupConfig{
+		Namespace:  "test-ns",
+		OutputDir:  outputDir,
+		BackupName: backupName,
+		Passphrase: "secret-passphrase",
+	})
+
+	assert.Error(t, err)
+	assert.Empty(t, archivePath)
+	assert.NoFileExists(t, plainPath)
+	assert.FileExists(t, encPath)
 }
 
 func TestRestore_AppliesResources(t *testing.T) {
@@ -243,13 +600,289 @@ func TestRestore_AppliesResources(t *testing.T) {
 	}, "auth-secrets.json")
 
 	dynClient := newFakeDynamicClient()
-	err := Restore(context.Background(), dynClient, archivePath, "restore-ns")
+	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
 	assert.Nil(t, err)
 
 	gvr := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
 	secret, err := dynClient.Resource(gvr).Namespace("restore-ns").Get(context.Background(), "test-secret", metav1.GetOptions{})
 	assert.Nil(t, err)
 	assert.Equal(t, "test-secret", secret.GetName())
+}
+
+func TestRestoreRejectsUnencryptedArchiveByDefault(t *testing.T) {
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []interface{}{},
+	}, "auth-secrets.json")
+
+	err := RestoreBackup(context.Background(), newFakeDynamicClient(), RestoreConfig{
+		Namespace:  "restore-ns",
+		BackupPath: archivePath,
+	})
+	assert.ErrorContains(t, err, "unencrypted archives are disabled")
+}
+
+func TestRestoreRejectsWhitespacePassphraseEvenWithOptOut(t *testing.T) {
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []interface{}{},
+	}, "auth-secrets.json")
+
+	err := RestoreBackup(context.Background(), newFakeDynamicClient(), RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		Passphrase:       "   ",
+		AllowUnencrypted: true,
+	})
+	assert.ErrorContains(t, err, "invalid restore passphrase")
+}
+
+func TestRestore_AppliesCloudCredentialsAndWorkflows(t *testing.T) {
+	// The helper creates one archive section at a time; add the workflow section
+	// to the same archive so validation and application are tested together.
+	tmpDir := t.TempDir()
+	backupDir := filepath.Join(tmpDir, backupDirName)
+	assert.NoError(t, os.Mkdir(backupDir, 0700))
+	workflowData := map[string]interface{}{
+		"apiVersion": "v1", "kind": "List", "items": []interface{}{
+			map[string]interface{}{
+				"apiVersion": "v1", "kind": "ConfigMap",
+				"metadata": map[string]interface{}{
+					"name": "workflow-one",
+					"labels": map[string]interface{}{
+						"app.kubernetes.io/name":      "krkn-operator",
+						"app.kubernetes.io/component": "file",
+						workflowFilePurposeLabel:      workflowFilePurpose,
+						workflowFileIDLabel:           "workflow-one-id",
+					},
+					"annotations": map[string]interface{}{workflowNameAnnotation: "workflow-one"},
+				},
+				"data": map[string]interface{}{"workflow.json": "{\"nodes\": []}"},
+			},
+		},
+	}
+	credentialsData := map[string]interface{}{
+		"apiVersion": "v1", "kind": "List", "items": []interface{}{
+			map[string]interface{}{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]interface{}{
+					"name": "aws-creds",
+					"labels": map[string]interface{}{
+						"app.kubernetes.io/name": "krkn-operator", "app.kubernetes.io/component": "cloud-credential",
+					},
+				},
+				"data": map[string]interface{}{"access-key": "test-secret"},
+			},
+		},
+	}
+	encoded, err := json.Marshal(workflowData)
+	assert.NoError(t, err)
+	assert.NoError(t, os.WriteFile(filepath.Join(backupDir, "workflow-configmaps.json"), encoded, 0600))
+	encoded, err = json.Marshal(credentialsData)
+	assert.NoError(t, err)
+	assert.NoError(t, os.WriteFile(filepath.Join(backupDir, "cloud-credential-secrets.json"), encoded, 0600))
+	archivePath := filepath.Join(tmpDir, "combined.tar.gz")
+	assert.NoError(t, createTarGz(archivePath, tmpDir, backupDirName))
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{Namespace: "restore-ns", BackupPath: archivePath, AllowUnencrypted: true}))
+	_, err = dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}).Namespace("restore-ns").Get(context.Background(), "aws-creds", metav1.GetOptions{})
+	assert.NoError(t, err)
+	_, err = dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace("restore-ns").Get(context.Background(), "workflow-one", metav1.GetOptions{})
+	assert.NoError(t, err)
+}
+
+func TestRestore_CreatesWorkflowNameReservation(t *testing.T) {
+	const (
+		namespace    = "restore-ns"
+		workflowName = "restored workflow"
+		fileID       = "workflow-source-id"
+	)
+	workflow := makeWorkflowConfigMap("file-"+fileID, workflowName, fileID, namespace)
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []interface{}{workflow.Object},
+	}, workflowConfigMapsFilename)
+
+	dynClient := newFakeDynamicClient()
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        namespace,
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
+
+	reservation, err := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace(namespace).Get(context.Background(), workflowReservationName(workflowName), metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.Equal(t, fileReservationComponent, reservation.GetLabels()["app.kubernetes.io/component"])
+	logicalName, found, err := unstructured.NestedString(reservation.Object, "data", "logicalName")
+	assert.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, workflowName, logicalName)
+	reservedFileID, found, err := unstructured.NestedString(reservation.Object, "data", "fileID")
+	assert.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, fileID, reservedFileID)
+}
+
+func TestRestore_RejectsDestinationWorkflowNameConflict(t *testing.T) {
+	const (
+		namespace    = "restore-ns"
+		workflowName = "duplicate workflow"
+	)
+	source := makeWorkflowConfigMap("file-source", workflowName, "source-id", namespace)
+	destination := makeWorkflowConfigMap("file-destination", workflowName, "destination-id", namespace)
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []interface{}{source.Object},
+	}, workflowConfigMapsFilename)
+
+	dynClient := newFakeDynamicClient(destination)
+	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        namespace,
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
+	assert.ErrorContains(t, err, "workflow name \"duplicate workflow\" already exists")
+
+	_, getErr := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace(namespace).Get(context.Background(), "file-source", metav1.GetOptions{})
+	assert.Error(t, getErr, "the conflicting workflow must not be restored")
+}
+
+func TestRestore_RejectsSameConfigMapNameWithDifferentWorkflowIdentity(t *testing.T) {
+	const namespace = "restore-ns"
+	source := makeWorkflowConfigMap("file-shared", "new workflow", "shared-id", namespace)
+	destination := makeWorkflowConfigMap("file-shared", "old workflow", "shared-id", namespace)
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "List",
+		"items":      []interface{}{source.Object},
+	}, workflowConfigMapsFilename)
+
+	dynClient := newFakeDynamicClient(destination)
+	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        namespace,
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
+	assert.ErrorContains(t, err, "already exists with a different workflow identity")
+
+	restored, getErr := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace(namespace).Get(context.Background(), destination.GetName(), metav1.GetOptions{})
+	assert.NoError(t, getErr)
+	assert.Equal(t, "old workflow", restored.GetAnnotations()[workflowNameAnnotation])
+}
+
+func TestApplyWorkflowResource_DoesNotModifyConfigMapWhenReservationConflicts(t *testing.T) {
+	const namespace = "restore-ns"
+	workflow := makeWorkflowConfigMap("file-shared", "workflow", "source-id", namespace)
+	destination := makeWorkflowConfigMap("file-shared", "workflow", "source-id", namespace)
+	reservation := makeUnstructured("v1", "ConfigMap", workflowReservationName("workflow"), namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name":      workflowReservationName("workflow"),
+			"namespace": namespace,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/name":      "krkn-operator",
+				"app.kubernetes.io/component": fileReservationComponent,
+			},
+		},
+		"data": map[string]interface{}{
+			"logicalName": "workflow",
+			"fileID":      "different-id",
+		},
+	})
+
+	dynClient := newFakeDynamicClient(destination, reservation)
+	err := applyWorkflowResource(context.Background(), dynClient, namespace, workflow)
+	assert.ErrorContains(t, err, "reserved by another file")
+
+	unchanged, getErr := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace(namespace).Get(context.Background(), destination.GetName(), metav1.GetOptions{})
+	assert.NoError(t, getErr)
+	assert.Equal(t, "workflow", unchanged.GetAnnotations()[workflowNameAnnotation])
+}
+
+func TestApplyWorkflowResource_AllowsMatchingIdentity(t *testing.T) {
+	const namespace = "restore-ns"
+	workflow := makeWorkflowConfigMap("file-shared", "workflow", "source-id", namespace)
+	workflow.Object["data"] = map[string]interface{}{"workflow.json": "new-content"}
+	destination := makeWorkflowConfigMap("file-shared", "workflow", "source-id", namespace)
+	destination.Object["data"] = map[string]interface{}{"workflow.json": "old-content"}
+	reservation := makeUnstructured("v1", "ConfigMap", workflowReservationName("workflow"), namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name":      workflowReservationName("workflow"),
+			"namespace": namespace,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/name":      "krkn-operator",
+				"app.kubernetes.io/component": fileReservationComponent,
+			},
+		},
+		"data": map[string]interface{}{
+			"logicalName": "workflow",
+			"fileID":      "source-id",
+		},
+	})
+
+	dynClient := newFakeDynamicClient(destination, reservation)
+	assert.NoError(t, applyWorkflowResource(context.Background(), dynClient, namespace, workflow))
+
+	updated, getErr := dynClient.Resource(schema.GroupVersionResource{
+		Group: "", Version: "v1", Resource: "configmaps",
+	}).Namespace(namespace).Get(context.Background(), destination.GetName(), metav1.GetOptions{})
+	assert.NoError(t, getErr)
+	data, found, dataErr := unstructured.NestedString(updated.Object, "data", "workflow.json")
+	assert.NoError(t, dataErr)
+	assert.True(t, found)
+	assert.Equal(t, "new-content", data)
+}
+
+func makeWorkflowConfigMap(name, workflowName, fileID, namespace string) *unstructured.Unstructured {
+	return makeUnstructured("v1", "ConfigMap", name, namespace, map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name":      name,
+			"namespace": namespace,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/name":      "krkn-operator",
+				"app.kubernetes.io/component": "file",
+				workflowFilePurposeLabel:      workflowFilePurpose,
+				workflowFileIDLabel:           fileID,
+			},
+			"annotations": map[string]interface{}{workflowNameAnnotation: workflowName},
+		},
+		"data": map[string]interface{}{"workflow.json": "{\"nodes\": []}"},
+	})
+}
+
+func TestRestore_RejectsUnlabeledCloudCredential(t *testing.T) {
+	archivePath := createTestArchive(t, map[string]interface{}{
+		"apiVersion": "v1", "kind": "List", "items": []interface{}{
+			map[string]interface{}{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]interface{}{
+					"name":   "unapproved-cloud-secret",
+					"labels": map[string]interface{}{"app.kubernetes.io/component": "cloud-credential"},
+				},
+			},
+		},
+	}, "cloud-credential-secrets.json")
+
+	err := RestoreBackup(context.Background(), newFakeDynamicClient(), RestoreConfig{
+		Namespace: "restore-ns", BackupPath: archivePath, AllowUnencrypted: true,
+	})
+	assert.ErrorContains(t, err, "not an operator cloud credential")
 }
 
 func TestRestore_ReplacesExistingResource(t *testing.T) {
@@ -275,7 +908,11 @@ func TestRestore_ReplacesExistingResource(t *testing.T) {
 		"data": map[string]interface{}{"old": "b2xk"},
 	})
 	dynClient := newFakeDynamicClient(existing)
-	assert.NoError(t, Restore(context.Background(), dynClient, archivePath, "restore-ns"))
+	assert.NoError(t, RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	}))
 
 	secret, err := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}).Namespace("restore-ns").Get(context.Background(), "same-name", metav1.GetOptions{})
 	assert.NoError(t, err)
@@ -300,7 +937,11 @@ func TestRestore_PreservesKrknUserActiveStatus(t *testing.T) {
 	existing := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknUser", "user1", "restore-ns", nil)
 	dynClient := newFakeDynamicClient(existing)
 
-	err := Restore(context.Background(), dynClient, archivePath, "restore-ns")
+	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
 	assert.NoError(t, err)
 
 	resource, err := dynClient.Resource(schema.GroupVersionResource{
@@ -372,8 +1013,9 @@ func TestRestore_LegacyProviderConfigUsesMigrationHandler(t *testing.T) {
 	var migrated []LegacyProviderConfig
 	dynClient := newFakeDynamicClient()
 	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
-		Namespace:  "restore-ns",
-		BackupPath: archivePath,
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
 		LegacyProviderConfigHandler: func(_ context.Context, configs []LegacyProviderConfig) error {
 			migrated = configs
 			return nil
@@ -424,8 +1066,9 @@ func TestRestore_ProviderOnlyArchiveUsesMigrationHandler(t *testing.T) {
 
 	var migrated []LegacyProviderConfig
 	err = RestoreBackup(context.Background(), newFakeDynamicClient(), RestoreConfig{
-		Namespace:  "restore-ns",
-		BackupPath: archivePath,
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
 		LegacyProviderConfigHandler: func(_ context.Context, configs []LegacyProviderConfig) error {
 			migrated = configs
 			return nil
@@ -454,7 +1097,7 @@ func TestRestore_WarnsWhenProviderSettingsHaveNoMigrationHandler(t *testing.T) {
 
 	var warning string
 	err := RestoreBackup(context.Background(), newFakeDynamicClient(), RestoreConfig{
-		Namespace: "restore-ns", BackupPath: archivePath,
+		Namespace: "restore-ns", BackupPath: archivePath, AllowUnencrypted: true,
 		WarningHandler: func(message string) {
 			warning = message
 		},
@@ -501,7 +1144,11 @@ func TestRestore_ValidatesEntireArchiveBeforeApplying(t *testing.T) {
 	assert.NoError(t, createTarGz(archivePath, tmpDir, backupDirName))
 
 	dynClient := newFakeDynamicClient()
-	err := Restore(context.Background(), dynClient, archivePath, "restore-ns")
+	err := RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "restore-ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "02-invalid.json")
 	_, getErr := dynClient.Resource(schema.GroupVersionResource{
@@ -524,7 +1171,11 @@ func TestRestore_CleansUpTempDir(t *testing.T) {
 	}, "auth-secrets.json")
 
 	dynClient := newFakeDynamicClient()
-	_ = Restore(context.Background(), dynClient, archivePath, "ns")
+	_ = RestoreBackup(context.Background(), dynClient, RestoreConfig{
+		Namespace:        "ns",
+		BackupPath:       archivePath,
+		AllowUnencrypted: true,
+	})
 
 	matches, _ := filepath.Glob(filepath.Join(os.TempDir(), "krkn-restore-*"))
 	for _, m := range matches {
@@ -667,6 +1318,38 @@ func listTarGzFiles(t *testing.T, archivePath string) []string {
 		}
 	}
 	return files
+}
+
+func readArchiveList(t *testing.T, archivePath, filename string) []interface{} {
+	t.Helper()
+	f, err := os.Open(archivePath)
+	assert.NoError(t, err)
+	defer f.Close()
+
+	gzr, err := gzip.NewReader(f)
+	assert.NoError(t, err)
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		assert.NoError(t, err)
+		if header.FileInfo().IsDir() || filepath.Base(header.Name) != filename {
+			continue
+		}
+		data, err := io.ReadAll(tr)
+		assert.NoError(t, err)
+		var list struct {
+			Items []interface{} `json:"items"`
+		}
+		assert.NoError(t, json.Unmarshal(data, &list))
+		return list.Items
+	}
+	t.Fatalf("archive file %q not found", filename)
+	return nil
 }
 
 func containsArchivePath(files []string, name string) bool {

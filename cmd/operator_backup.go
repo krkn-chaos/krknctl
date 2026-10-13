@@ -22,14 +22,17 @@ var newOperatorDynamicClient = func(config *rest.Config) (dynamic.Interface, err
 func NewOperatorBackupCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "backup <namespace>",
-		Short: "back up krkn-operator configuration to a .tar.gz archive",
+		Short: "back up krkn-operator configuration to an encrypted archive",
 		Long: `Exports krkn-operator admin settings—users, groups, targets, providers,
 target authentication, and provider configuration—from a Kubernetes namespace
-into a timestamped .tar.gz archive.
+into a timestamped encrypted .tar.gz.enc archive by default.
 
 Cluster-specific metadata is stripped so the archive can be restored to a
-different namespace or cluster. Runtime state and the JWT signing secret are
-intentionally excluded.`,
+different namespace or cluster. Cloud credentials, saved workflow templates,
+completed scenario/graph run history, and generated reports are included;
+active runs are excluded. Protect the archive as sensitive data. Other runtime state and the
+JWT signing secret are intentionally excluded. Use --allow-unencrypted only when a
+plaintext archive is explicitly required.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			namespace := args[0]
@@ -53,10 +56,18 @@ intentionally excluded.`,
 				return fmt.Errorf("failed to create dynamic client: %w", err)
 			}
 
+			allowUnencrypted, _ := cmd.Flags().GetBool("allow-unencrypted")
+			passphrase, _ := cmd.Flags().GetString("passphrase")
+			if passphrase == "" && !allowUnencrypted {
+				passphrase = os.Getenv("KRKNCTL_BACKUP_PASSPHRASE")
+			}
+
 			fmt.Printf("Backing up krkn-operator resources from namespace: %s\n", namespace)
 			archivePath, err := backup.CreateBackup(cmd.Context(), dynClient, backup.BackupConfig{
-				Namespace: namespace,
-				OutputDir: outputDir,
+				Namespace:        namespace,
+				OutputDir:        outputDir,
+				Passphrase:       passphrase,
+				AllowUnencrypted: allowUnencrypted,
 			})
 			if archivePath != "" {
 				fmt.Printf("Backup saved to: %s\n", archivePath)
@@ -72,7 +83,7 @@ intentionally excluded.`,
 func NewOperatorRestoreCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "restore <archive-path> <namespace>",
-		Short: "restore krkn-operator configuration from a .tar.gz archive",
+		Short: "restore krkn-operator configuration from an encrypted archive",
 		Long: `Extracts an operator admin-settings archive and applies its resources to
 the target namespace.
 
@@ -84,7 +95,9 @@ krknctl and are reported as a warning. The operator console supplies the
 provider migration handler when provider settings need to be restored.
 
 WARNING: restoring replaces existing operator-managed resources with the
-contents of the archive. Verify the archive and destination namespace first.`,
+contents of the archive. Verify the archive and destination namespace first.
+Encrypted archives are required by default; use --allow-unencrypted only for
+an explicitly approved plaintext archive.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			archivePath := args[0]
@@ -108,10 +121,18 @@ contents of the archive. Verify the archive and destination namespace first.`,
 				return fmt.Errorf("failed to create dynamic client: %w", err)
 			}
 
+			allowUnencrypted, _ := cmd.Flags().GetBool("allow-unencrypted")
+			passphrase, _ := cmd.Flags().GetString("passphrase")
+			if passphrase == "" && !allowUnencrypted {
+				passphrase = os.Getenv("KRKNCTL_BACKUP_PASSPHRASE")
+			}
+
 			fmt.Printf("Restoring resources from %s to namespace: %s\n", archivePath, namespace)
 			if err := backup.RestoreBackup(cmd.Context(), dynClient, backup.RestoreConfig{
 				BackupPath:             archivePath,
 				Namespace:              namespace,
+				Passphrase:             passphrase,
+				AllowUnencrypted:       allowUnencrypted,
 				RefreshTargetReadiness: true,
 				WarningHandler: func(message string) {
 					fmt.Printf("Warning: %s\n", message)
@@ -125,6 +146,8 @@ contents of the archive. Verify the archive and destination namespace first.`,
 			fmt.Printf("  kubectl get krknusergroups -n %s\n", namespace)
 			fmt.Printf("  kubectl get krknoperatortargets -n %s\n", namespace)
 			fmt.Printf("  kubectl get krknoperatortargetproviders -n %s\n", namespace)
+			fmt.Printf("  kubectl get krknscenarioruns -n %s\n", namespace)
+			fmt.Printf("  kubectl get krkngraphruns -n %s\n", namespace)
 			fmt.Printf("  kubectl get secrets -n %s -l 'app.kubernetes.io/component=authentication'\n", namespace)
 			fmt.Printf("  kubectl get secrets -n %s -l 'app.kubernetes.io/component=user-auth'\n", namespace)
 			fmt.Printf("  kubectl get secrets -n %s -l 'krkn-target-uuid'\n", namespace)
