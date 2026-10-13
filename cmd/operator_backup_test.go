@@ -25,7 +25,7 @@ func TestOperatorBackupCommand(t *testing.T) {
 	cmd := NewOperatorBackupCommand()
 
 	assert.Equal(t, "backup <namespace>", cmd.Use)
-	assert.NotContains(t, cmd.Long, "Cloud credentials")
+	assert.Contains(t, cmd.Long, "Cloud credentials")
 
 	cmd.SetArgs([]string{})
 	assert.Error(t, cmd.Execute())
@@ -55,12 +55,50 @@ func TestOperatorBackupCommandSuccess(t *testing.T) {
 	outputDir := t.TempDir()
 	cmd := NewOperatorBackupCommand()
 	cmd.Flags().String("output", outputDir, "directory for the test archive")
+	cmd.Flags().String("passphrase", "test-passphrase", "passphrase")
 	cmd.SetArgs([]string{"test-ns"})
 
 	assert.NoError(t, cmd.Execute())
-	archives, err := filepath.Glob(filepath.Join(outputDir, "*.tar.gz"))
+	archives, err := filepath.Glob(filepath.Join(outputDir, "*.tar.gz.enc"))
 	assert.NoError(t, err)
 	assert.Len(t, archives, 1)
+}
+
+func TestOperatorBackupCommandAllowUnencryptedIgnoresEnvironmentPassphrase(t *testing.T) {
+	t.Setenv("KRKNCTL_BACKUP_PASSPHRASE", "environment-passphrase")
+	originalBuildConfig := buildOperatorRESTConfig
+	originalDynamicClient := newOperatorDynamicClient
+	t.Cleanup(func() {
+		buildOperatorRESTConfig = originalBuildConfig
+		newOperatorDynamicClient = originalDynamicClient
+	})
+
+	buildOperatorRESTConfig = func(_, _ string) (*rest.Config, error) {
+		return &rest.Config{}, nil
+	}
+	newOperatorDynamicClient = func(*rest.Config) (dynamic.Interface, error) {
+		return newCommandTestDynamicClient(&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "krkn.krkn-chaos.dev/v1alpha1",
+			"kind":       "KrknUser",
+			"metadata": map[string]interface{}{
+				"name": "test-user", "namespace": "test-ns",
+			},
+		}}), nil
+	}
+
+	outputDir := t.TempDir()
+	cmd := NewOperatorBackupCommand()
+	cmd.Flags().String("output", outputDir, "directory for the test archive")
+	cmd.Flags().Bool("allow-unencrypted", false, "allow plaintext backups")
+	cmd.SetArgs([]string{"--allow-unencrypted", "test-ns"})
+
+	assert.NoError(t, cmd.Execute())
+	plainArchives, err := filepath.Glob(filepath.Join(outputDir, "*.tar.gz"))
+	assert.NoError(t, err)
+	assert.Len(t, plainArchives, 1)
+	encryptedArchives, err := filepath.Glob(filepath.Join(outputDir, "*.tar.gz.enc"))
+	assert.NoError(t, err)
+	assert.Empty(t, encryptedArchives)
 }
 
 func TestOperatorRestoreCommand(t *testing.T) {
@@ -74,6 +112,7 @@ func TestOperatorRestoreCommand(t *testing.T) {
 }
 
 func TestOperatorRestoreCommandSuccess(t *testing.T) {
+	t.Setenv("KRKNCTL_BACKUP_PASSPHRASE", "environment-passphrase")
 	originalBuildConfig := buildOperatorRESTConfig
 	originalDynamicClient := newOperatorDynamicClient
 	t.Cleanup(func() {
@@ -90,7 +129,8 @@ func TestOperatorRestoreCommandSuccess(t *testing.T) {
 	}
 
 	cmd := NewOperatorRestoreCommand()
-	cmd.SetArgs([]string{createCommandTestArchive(t), "restore-ns"})
+	cmd.Flags().Bool("allow-unencrypted", false, "allow plaintext archives")
+	cmd.SetArgs([]string{"--allow-unencrypted", createCommandTestArchive(t), "restore-ns"})
 
 	assert.NoError(t, cmd.Execute())
 	secret, err := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}).Namespace("restore-ns").Get(
@@ -110,8 +150,11 @@ func newCommandTestDynamicClient(objects ...runtime.Object) dynamic.Interface {
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusers"}:                   "KrknUserList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusergroups"}:              "KrknUserGroupList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkncategories"}:              "KrknCategoryList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargets"}:         "KrknOperatorTargetList",
 		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargetproviders"}: "KrknOperatorTargetProviderList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknscenarioruns"}:            "KrknScenarioRunList",
+		{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkngraphruns"}:               "KrknGraphRunList",
 		{Group: "", Version: "v1", Resource: "secrets"}:                                              "SecretList",
 		{Group: "", Version: "v1", Resource: "configmaps"}:                                           "ConfigMapList",
 	}, objects...)
