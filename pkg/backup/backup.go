@@ -37,6 +37,13 @@ type BackupConfig struct {
 	OutputDir string
 	// BackupName is an optional archive filename, with or without .tar.gz.
 	BackupName string
+	// Passphrase, when non-empty, encrypts the archive with AES-256-GCM.
+	// The resulting file has the additional .enc suffix.
+	Passphrase string
+	// AllowUnencrypted explicitly permits writing a plaintext archive. It is
+	// false by default because backup archives contain sensitive Kubernetes
+	// Secret data.
+	AllowUnencrypted bool
 }
 
 type ResourceSpec struct {
@@ -44,22 +51,37 @@ type ResourceSpec struct {
 	Filename      string
 	LabelSelector string
 	ExcludeNames  map[string]struct{}
+	// StatusPhases limits this resource to objects whose status.phase matches
+	// one of these values. It is used for immutable run history so active runs
+	// are not captured.
+	StatusPhases []string
+	// PreserveStatus keeps the status section in the archive. Run history is
+	// historical data, so its phase, timing, and scores must be retained.
+	PreserveStatus bool
 }
 
 var resourceSpecs = []ResourceSpec{
 	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusers"}, Filename: "krknuser.json"},
 	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknusergroups"}, Filename: "krknusergroup.json"},
+	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkncategories"}, Filename: "krkncategory.json"},
 	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargets"}, Filename: "krknoperatortarget.json"},
+	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknscenarioruns"}, Filename: "krknscenariorun.json", StatusPhases: []string{"Succeeded", "PartiallyFailed", "Failed"}, PreserveStatus: true},
+	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krkngraphruns"}, Filename: "krkngraphrun.json", StatusPhases: []string{"Completed", "Failed", "PartiallyFailed"}, PreserveStatus: true},
 	// Provider registrations identify source-cluster providers. They remain in
 	// the archive for inventory/compatibility, but restore intentionally leaves
 	// them to the destination operator/provider discovery path.
 	{GVR: schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknoperatortargetproviders"}, Filename: "krknoperatortargetprovider.json"},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "auth-secrets.json", LabelSelector: "app.kubernetes.io/component=authentication", ExcludeNames: map[string]struct{}{"krkn-operator-jwt": {}}},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "user-auth-secrets.json", LabelSelector: "app.kubernetes.io/component=user-auth"},
+	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "identity-provider-secrets.json", LabelSelector: "krkn.krkn-chaos.dev/identity-provider=true"},
+	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "oidc-block-secrets.json", LabelSelector: "krkn.krkn-chaos.dev/oidc-block=true"},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "target-secrets.json", LabelSelector: "krkn-target-uuid"},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "elasticsearch-secrets.json", LabelSelector: "app.kubernetes.io/component=elasticsearch-config"},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "registry-secrets.json", LabelSelector: "app.kubernetes.io/component=registry"},
+	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}, Filename: "cloud-credential-secrets.json", LabelSelector: "app.kubernetes.io/name=krkn-operator,app.kubernetes.io/component=cloud-credential"},
 	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}, Filename: "provider-configmaps.json", LabelSelector: "krkn.krkn-chaos.dev/provider-config=true"},
+	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}, Filename: "workflow-configmaps.json", LabelSelector: "files.krkn.krkn-chaos.dev/file-purpose=workflow-template"},
+	{GVR: schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}, Filename: "report-configmaps.json", LabelSelector: "app=krkn-operator,component=reports"},
 }
 
 // AllResourceSpecs returns a copy of the operator-compatible inventory.
@@ -73,15 +95,25 @@ func AllResourceSpecs() []ResourceSpec {
 				result[i].ExcludeNames[name] = struct{}{}
 			}
 		}
+		result[i].StatusPhases = append([]string(nil), spec.StatusPhases...)
 	}
 	return result
 }
 
 // CreateBackup creates an admin-settings archive from Kubernetes.
-func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config BackupConfig) (string, error) {
+func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config BackupConfig) (resultPath string, retErr error) {
 	namespace := config.Namespace
 	if strings.TrimSpace(namespace) == "" {
 		return "", fmt.Errorf("namespace must not be empty")
+	}
+	hasPassphrase := config.Passphrase != ""
+	if !hasPassphrase && !config.AllowUnencrypted {
+		return "", fmt.Errorf("backup encryption passphrase is required unless unencrypted backups are explicitly allowed")
+	}
+	if hasPassphrase {
+		if err := ValidatePassphrase(config.Passphrase); err != nil {
+			return "", fmt.Errorf("invalid backup passphrase: %w", err)
+		}
 	}
 	outputDir := config.OutputDir
 	if outputDir == "" {
@@ -95,7 +127,16 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 	if err != nil {
 		return "", fmt.Errorf("failed to create temporary directory: %w", err)
 	}
-	defer os.RemoveAll(tempParent)
+	defer func() {
+		if cleanupErr := os.RemoveAll(tempParent); cleanupErr != nil {
+			if retErr == nil {
+				resultPath = ""
+				retErr = fmt.Errorf("failed to clean up temporary backup data: %w", cleanupErr)
+				return
+			}
+			retErr = fmt.Errorf("%w; failed to clean up temporary backup data: %v", retErr, cleanupErr)
+		}
+	}()
 
 	backupDir := filepath.Join(tempParent, backupDirName)
 	if err := os.Mkdir(backupDir, 0700); err != nil {
@@ -114,7 +155,7 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 			continue
 		}
 
-		data, err := buildListJSON(spec.GVR, list)
+		data, err := buildListJSONForSpec(spec, list)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", spec.Filename, err))
 			continue
@@ -147,12 +188,20 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 	if !strings.HasSuffix(archiveName, ".tar.gz") {
 		archivePath += ".tar.gz"
 	}
-	tmpFile, err := os.CreateTemp(outputDir, ".krkn-backup-*.tmp")
+	archiveDir := outputDir
+	if hasPassphrase {
+		// Keep the plaintext archive inside the private temporary directory
+		// until it has been encrypted. This avoids leaving plaintext backup
+		// data in the user's output directory if the process is interrupted.
+		archiveDir = tempParent
+	}
+	tmpFile, err := os.CreateTemp(archiveDir, ".krkn-backup-*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temporary archive: %w", err)
 	}
 	tmpArchive := tmpFile.Name()
-	if err := createTarGzFile(tmpFile, filepath.Dir(tempParent), filepath.Base(tempParent)); err != nil {
+	archiveWriter := io.Writer(&sizeLimitWriter{dst: tmpFile, limit: maxCryptoPlaintextSize})
+	if err := createTarGzFile(archiveWriter, filepath.Dir(tempParent), filepath.Base(tempParent)); err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmpArchive)
 		return "", fmt.Errorf("failed to create archive: %w", err)
@@ -161,16 +210,33 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 		_ = os.Remove(tmpArchive)
 		return "", fmt.Errorf("failed to close archive: %w", err)
 	}
+	if hasPassphrase {
+		encPath := archivePath + encryptedSuffix
+		if err := EncryptFile(tmpArchive, encPath, config.Passphrase); err != nil {
+			_ = os.Remove(tmpArchive)
+			return "", fmt.Errorf("encryption failed: %w", err)
+		}
+		if err := os.Remove(tmpArchive); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("encrypted backup created at %q, but failed to remove temporary archive: %w", encPath, err)
+		}
+		return encPath, nil
+	}
+
 	// Linking creates the final name without replacing an existing archive.
-	// The temporary file and final path are in the same directory, so this is
-	// atomic and cannot follow a pre-existing symlink at the final path.
+	// The temporary file and final path are in the same directory for plaintext
+	// opt-out backups, so this is atomic and cannot follow a pre-existing
+	// symlink at the final path.
 	if err := os.Link(tmpArchive, archivePath); err != nil {
 		_ = os.Remove(tmpArchive)
 		return "", fmt.Errorf("failed to finalize archive %q: %w", archivePath, err)
 	}
-	if err := os.Remove(tmpArchive); err != nil {
+	if err := os.Remove(tmpArchive); err != nil && !os.IsNotExist(err) {
+		if cleanupErr := os.Remove(archivePath); cleanupErr != nil && !os.IsNotExist(cleanupErr) {
+			return "", fmt.Errorf("failed to remove temporary archive: %w; failed to remove finalized archive: %v", err, cleanupErr)
+		}
 		return "", fmt.Errorf("failed to remove temporary archive: %w", err)
 	}
+
 	return archivePath, nil
 }
 
@@ -179,12 +245,6 @@ func validateBackupName(name string) error {
 		return fmt.Errorf("invalid backup name: must be a single file name")
 	}
 	return nil
-}
-
-// Backup is retained for compatibility with the original krknctl API.
-// Deprecated: use CreateBackup with BackupConfig.
-func Backup(ctx context.Context, dynClient dynamic.Interface, _ interface{}, namespace, outputDir string) (string, error) {
-	return CreateBackup(ctx, dynClient, BackupConfig{Namespace: namespace, OutputDir: outputDir})
 }
 
 func listResources(ctx context.Context, dynClient dynamic.Interface, namespace string, spec ResourceSpec) (*unstructured.UnstructuredList, error) {
@@ -198,15 +258,31 @@ func listResources(ctx context.Context, dynClient dynamic.Interface, namespace s
 		if _, excluded := spec.ExcludeNames[item.GetName()]; excluded {
 			continue
 		}
+		if len(spec.StatusPhases) > 0 {
+			phase, found, err := unstructured.NestedString(item.Object, "status", "phase")
+			if err != nil || !found || !containsString(spec.StatusPhases, phase) {
+				continue
+			}
+		}
 		filtered.Items = append(filtered.Items, *item.DeepCopy())
 	}
 	return filtered, nil
 }
 
 func buildListJSON(gvr schema.GroupVersionResource, list *unstructured.UnstructuredList) ([]byte, error) {
+	return buildListJSONWithStatus(gvr, list, false)
+}
+
+func buildListJSONForSpec(spec ResourceSpec, list *unstructured.UnstructuredList) ([]byte, error) {
+	return buildListJSONWithStatus(spec.GVR, list, spec.PreserveStatus)
+}
+
+func buildListJSONWithStatus(gvr schema.GroupVersionResource, list *unstructured.UnstructuredList, preserveStatus bool) ([]byte, error) {
 	items := make([]interface{}, 0, len(list.Items))
 	for i := range list.Items {
-		items = append(items, stripMetadata(list.Items[i].DeepCopy().Object))
+		object := list.Items[i].DeepCopy().Object
+		stripMetadataForArchive(object, preserveStatus)
+		items = append(items, object)
 	}
 	apiVersion := gvr.Version
 	if gvr.Group != "" {
@@ -220,24 +296,31 @@ func buildListJSON(gvr schema.GroupVersionResource, list *unstructured.Unstructu
 }
 
 func stripMetadata(obj map[string]interface{}) map[string]interface{} {
+	stripMetadataForArchive(obj, false)
+	return obj
+}
+
+func stripMetadataForArchive(obj map[string]interface{}, preserveStatus bool) map[string]interface{} {
 	// Status is observed state, not portable configuration. It must be
 	// recalculated by the destination operator after restoration. A user's
 	// active flag is the exception: it is persisted account policy, and the
 	// authentication middleware uses it to decide whether login is allowed.
-	var userActive bool
-	var hasUserActive bool
-	if obj["kind"] == "KrknUser" {
-		if active, found, err := unstructured.NestedBool(obj, "status", "active"); err == nil && found {
-			userActive = active
-			hasUserActive = true
+	if !preserveStatus {
+		var userActive bool
+		var hasUserActive bool
+		if obj["kind"] == "KrknUser" {
+			if active, found, err := unstructured.NestedBool(obj, "status", "active"); err == nil && found {
+				userActive = active
+				hasUserActive = true
+			}
+		}
+		delete(obj, "status")
+		if hasUserActive {
+			obj["status"] = map[string]interface{}{"active": userActive}
 		}
 	}
-	delete(obj, "status")
-	if hasUserActive {
-		obj["status"] = map[string]interface{}{"active": userActive}
-	}
 	if metadata, ok := obj["metadata"].(map[string]interface{}); ok {
-		for _, field := range []string{"resourceVersion", "uid", "creationTimestamp", "generation", "managedFields"} {
+		for _, field := range []string{"resourceVersion", "uid", "creationTimestamp", "generation", "managedFields", "ownerReferences"} {
 			delete(metadata, field)
 		}
 		if annotations, ok := metadata["annotations"].(map[string]interface{}); ok {
@@ -250,13 +333,37 @@ func stripMetadata(obj map[string]interface{}) map[string]interface{} {
 	return obj
 }
 
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}
+
 // StripMetadata is retained for callers and tests that used the original
 // krknctl backup helper.
 func StripMetadata(obj map[string]interface{}) {
 	stripMetadata(obj)
 }
 
-func createTarGzFile(file *os.File, sourceParent, rootName string) error {
+type sizeLimitWriter struct {
+	dst     io.Writer
+	limit   int64
+	written int64
+}
+
+func (w *sizeLimitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.limit-w.written {
+		return 0, fmt.Errorf("backup archive exceeds maximum size (%d MB)", w.limit/(1<<20))
+	}
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
+}
+
+func createTarGzFile(file io.Writer, sourceParent, rootName string) error {
 	gzipWriter := gzip.NewWriter(file)
 	tarWriter := tar.NewWriter(gzipWriter)
 	sourceRoot, err := os.OpenRoot(sourceParent)
