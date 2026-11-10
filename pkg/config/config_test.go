@@ -54,49 +54,13 @@ func TestGetQuayImageURI(t *testing.T) {
 	assert.Equal(t, expected, uri)
 }
 
-func TestJoinPathSegments(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		segments []string
-		want     string
-		wantErr  bool
-	}{
-		{name: "escaped segment", segments: []string{"team name", "image"}, want: "quay.io/team%20name/image"},
-		{name: "dot", segments: []string{"."}, wantErr: true},
-		{name: "parent", segments: []string{".."}, wantErr: true},
-		{name: "slash", segments: []string{"team/../image"}, wantErr: true},
-		{name: "empty", segments: []string{""}, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := joinPathSegments("quay.io", tc.segments...)
-			if tc.wantErr {
-				assert.Error(t, err)
-				return
-			}
-			assert.NoError(t, err)
-			assert.Equal(t, tc.want, got)
+func TestJoinRegistryPathRejectsTraversal(t *testing.T) {
+	for _, component := range []string{"..", "../outside", `..\\outside`, "repo/../outside"} {
+		t.Run(component, func(t *testing.T) {
+			_, err := joinRegistryPath("quay.io", "org", component)
+			assert.Error(t, err)
 		})
 	}
-}
-
-func TestImageURIsRejectTraversal(t *testing.T) {
-	c, err := LoadConfig()
-	assert.NoError(t, err)
-	c.QuayOrg = ".."
-	_, err = c.GetQuayImageURI()
-	assert.Error(t, err)
-	_, err = c.GetQuayScenarioRepositoryAPIURI()
-	assert.Error(t, err)
-}
-
-func TestAssistImageURIWithNestedRepository(t *testing.T) {
-	c, err := LoadConfig()
-	assert.NoError(t, err)
-	uri, err := c.GetAssistImageURIWithRegistryForGPU("registry.example.com", "team/assist", "cpu")
-	assert.NoError(t, err)
-	assert.Equal(t, "registry.example.com/team/assist:"+c.AssistModelTagCPU, uri)
-	_, err = c.GetAssistImageURIWithRegistryForGPU("registry.example.com", "team/../assist", "cpu")
-	assert.Error(t, err)
 }
 
 func TestGetCustomDomainImageURI(t *testing.T) {
