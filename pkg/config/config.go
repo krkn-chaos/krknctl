@@ -5,8 +5,10 @@ package config
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/url"
+	"strings"
 
 	"github.com/krkn-chaos/krknctl/pkg/gpudetect"
 )
@@ -107,33 +109,48 @@ func LoadConfig() (Config, error) {
 	return config, nil
 }
 
-func (c *Config) GetQuayImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
+// joinURLPath escapes individual segments without escaping repository or API path separators.
+func joinURLPath(base string, parts ...string) (string, error) {
+	u, err := url.Parse(base)
 	if err != nil {
 		return "", err
 	}
-	return imageURI, nil
+	joined := false
+	for _, part := range parts {
+		for segment := range strings.SplitSeq(part, "/") {
+			switch segment {
+			case "":
+				continue
+			case ".", "..":
+				return "", fmt.Errorf("invalid URL path component %q", segment)
+			}
+			u = u.JoinPath(url.PathEscape(segment))
+			joined = true
+		}
+	}
+	if len(parts) > 0 && strings.HasSuffix(parts[len(parts)-1], "/") {
+		u = u.JoinPath("/")
+	} else if !joined {
+		u = u.JoinPath("")
+	}
+	return u.String(), nil
+}
+
+func (c *Config) GetQuayImageURI() (string, error) {
+	return joinURLPath(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
 }
 
 func (c *Config) GetCustomDomainImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.CustomDomainHost, c.QuayOrg, c.QuayScenarioRegistry)
-	if err != nil {
-		return "", err
-	}
-	return imageURI, nil
+	return joinURLPath(c.CustomDomainHost, c.QuayOrg, c.QuayScenarioRegistry)
 }
 
 func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
 	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayScenarioRegistry)
-	if err != nil {
-		return "", err
-	}
-	return repositoryURI, nil
+	return joinURLPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayScenarioRegistry)
 }
 
 func (c *Config) GetVisualizeImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.VisualizeImageName)
+	imageURI, err := joinURLPath(c.QuayHost, c.QuayOrg, c.VisualizeImageName)
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +158,7 @@ func (c *Config) GetVisualizeImageURI() (string, error) {
 }
 
 func (c *Config) GetDashboardImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.DashboardImageName)
+	imageURI, err := joinURLPath(c.QuayHost, c.QuayOrg, c.DashboardImageName)
 	if err != nil {
 		return "", err
 	}
@@ -150,11 +167,7 @@ func (c *Config) GetDashboardImageURI() (string, error) {
 
 func (c *Config) GetQuayBaseImageRepositoryAPIURI() (string, error) {
 	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayBaseImageRegistry)
-	if err != nil {
-		return "", err
-	}
-	return repositoryURI, nil
+	return joinURLPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayBaseImageRegistry)
 }
 
 // GetAssistImageURI returns the assist container image URI based on detected GPU type
@@ -171,7 +184,7 @@ func (c *Config) GetAssistImageURI() (string, gpudetect.GPUType, error) {
 
 // GetAssistImageURIForGPU returns the assist container image URI for a specific GPU type
 func (c *Config) GetAssistImageURIForGPU(gpuType gpudetect.GPUType) (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.AssistRegistry)
+	imageURI, err := joinURLPath(c.QuayHost, c.QuayOrg, c.AssistRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -220,7 +233,7 @@ func (c *Config) GetAssistImageURIWithRegistryForGPU(registryURL string, assistR
 	}
 
 	// Build image URI with custom registry
-	imageURI, err := url.JoinPath(registryURL, repo)
+	imageURI, err := joinURLPath(registryURL, repo)
 	if err != nil {
 		return "", err
 	}
