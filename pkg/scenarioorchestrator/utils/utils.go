@@ -232,10 +232,17 @@ func podmanDarwinSocket(config config.Config, home string) *string {
 	return &socket
 }
 
+// podmanCLITimeout bounds the podman commands that look up the machine
+// socket. The lookup runs before every command on macOS without
+// podman-mac-helper, so a podman CLI that hangs must not hold krknctl up.
+var podmanCLITimeout = 10 * time.Second
+
 // podmanRunningMachineSocket asks the podman CLI for the API socket of the
 // running Podman machine.
 func podmanRunningMachineSocket() (string, error) {
-	out, err := exec.Command("podman", "machine", "list", "--format", "json").Output() // #nosec G204 -- fixed podman argv
+	ctx, cancel := context.WithTimeout(context.Background(), podmanCLITimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "machine", "list", "--format", "json").Output() // #nosec G204 -- fixed podman argv
 	if err != nil {
 		return "", err
 	}
@@ -251,7 +258,7 @@ func podmanRunningMachineSocket() (string, error) {
 			continue
 		}
 		name := strings.TrimSuffix(strings.TrimSpace(m.Name), "*")
-		out, err := exec.Command("podman", "machine", "inspect", "--format", "{{.ConnectionInfo.PodmanSocket.Path}}", name).Output() // #nosec G204 -- argv only, name from podman machine list
+		out, err := exec.CommandContext(ctx, "podman", "machine", "inspect", "--format", "{{.ConnectionInfo.PodmanSocket.Path}}", name).Output() // #nosec G204 -- argv only, name from podman machine list
 		if err != nil {
 			return "", err
 		}

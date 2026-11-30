@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	krknctlconfig "github.com/krkn-chaos/krknctl/pkg/config"
 	"github.com/krkn-chaos/krknctl/pkg/scenarioorchestrator/models"
@@ -242,6 +243,16 @@ esac
 	writePodman("exit 125\n")
 	_, err = podmanRunningMachineSocket()
 	assert.NotNil(t, err)
+
+	// a podman CLI that hangs is cut off after the timeout
+	restoreTimeout := podmanCLITimeout
+	podmanCLITimeout = 200 * time.Millisecond
+	defer func() { podmanCLITimeout = restoreTimeout }()
+	writePodman("exec /bin/sleep 30\n")
+	start := time.Now()
+	_, err = podmanRunningMachineSocket()
+	assert.NotNil(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
 }
 
 func TestDetectContainerRuntime(t *testing.T) {
