@@ -125,11 +125,17 @@ func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCo
 
 			if field.Type != typing.File {
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
-			} else if field.Type == typing.File {
+			} else if typing.IsFile(*value) {
+				// An explicit local file is bind-mounted and the variable points
+				// at the in-container mount path.
 				if field.MountPath != nil {
 					volumes[*value] = *field.MountPath
 					environment[*field.Variable] = ParsedField{value: *field.MountPath, secret: field.Secret}
 				}
+			} else {
+				// File fields with an in-container default path (e.g. alerts-path)
+				// export the path unchanged and mount nothing.
+				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
 			}
 		}
 
@@ -470,7 +476,7 @@ func GetLatest(config config.Config) (*string, error) {
 }
 
 func IsDeprecated(config config.Config) (*bool, error) {
-	githubAPIURL, err := url.JoinPath(config.GithubReleaseAPI, config.Version)
+	githubAPIURL, err := url.JoinPath(config.GithubReleaseAPI, url.PathEscape(config.Version))
 	if err != nil {
 		return nil, err
 	}
