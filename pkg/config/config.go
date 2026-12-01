@@ -142,9 +142,8 @@ func (c *Config) GetCustomDomainImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	segments := append(strings.Split(c.QuayRepositoryAPI, "/"), c.QuayOrg, c.QuayScenarioRegistry)
-	repositoryURI, err := joinPathSegments(baseHost, segments...)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := joinPathSegments(apiBaseURL, c.QuayOrg, c.QuayScenarioRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -168,9 +167,8 @@ func (c *Config) GetDashboardImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayBaseImageRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	segments := append(strings.Split(c.QuayRepositoryAPI, "/"), c.QuayOrg, c.QuayBaseImageRegistry)
-	repositoryURI, err := joinPathSegments(baseHost, segments...)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := joinPathSegments(apiBaseURL, c.QuayOrg, c.QuayBaseImageRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -239,7 +237,15 @@ func (c *Config) GetAssistImageURIWithRegistryForGPU(registryURL string, assistR
 		repo = c.AssistRegistry
 	}
 
-	// Build image URI with custom registry
+	// Build image URI with custom registry.
+	// assistRepo may be a namespaced repository path (e.g. "team/assist"),
+	// so it is split into components and each component is validated and
+	// escaped separately via joinPathSegments: url.PathEscape on the whole
+	// string would encode the "/" separators as %2F, producing an invalid
+	// OCI image reference (registry/team%2Fassist:tag) and failing pulls,
+	// while joining the escaped components back into a single string before
+	// url.JoinPath hides traversal components (e.g. "team/../assist") from
+	// validation.
 	imageURI, err := joinPathSegments(registryURL, strings.Split(repo, "/")...)
 	if err != nil {
 		return "", err
