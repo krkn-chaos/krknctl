@@ -521,6 +521,17 @@ func executeScenario(scenarioName string, scenarioDetail *models.ScenarioDetail,
 						secret: field.Secret,
 					}
 					environment[*field.Variable] = value
+				} else if field.Default != nil && value == *field.Default {
+					// File field with an in-container default path: export the
+					// path unchanged and mount nothing. Checked before the
+					// local-file test so a host file that happens to exist at
+					// the same relative path is never bind-mounted for the
+					// schema default.
+					parsedFields[*field.Variable] = ParsedField{
+						value:  value,
+						secret: field.Secret,
+					}
+					environment[*field.Variable] = value
 				} else if typing.IsFile(value) {
 					// An explicit local file is bind-mounted and the variable
 					// points at the in-container mount path.
@@ -551,6 +562,17 @@ func executeScenario(scenarioName string, scenarioDetail *models.ScenarioDetail,
 			if value, exists := formEnv[*field.Variable]; exists {
 				if field.Type != typing.File {
 					// Regular environment variable
+					parsedFields[*field.Variable] = ParsedField{
+						value:  value,
+						secret: field.Secret,
+					}
+					environment[*field.Variable] = value
+				} else if field.Default != nil && value == *field.Default {
+					// File field with an in-container default path: export the
+					// path unchanged and mount nothing. Checked before the
+					// local-file test so a host file that happens to exist at
+					// the same relative path is never bind-mounted for the
+					// schema default.
 					parsedFields[*field.Variable] = ParsedField{
 						value:  value,
 						secret: field.Secret,

@@ -244,25 +244,33 @@ func (f *InputField) Validate(value *string) (*string, error) {
 				return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
 			}
 		case File:
-			expandedValue, err := utils.ExpandFolder(*selectedValue, nil)
-			if err != nil {
-				return nil, err
-			}
-			if IsFile(*expandedValue) {
-				// An explicit local file is bind-mounted; the variable receives
-				// the in-container mount path.
-				if f.MountPath == nil || *f.MountPath == "" {
-					return nil, errors.New("mount path not set in schema")
-				}
-				selectedValue = expandedValue
-			} else if f.Default != nil && *selectedValue == *f.Default {
-				// A file field may declare an in-container path as its default
-				// (for example the Prometheus alert profile). That path is not
-				// a local file, so pass it through unchanged and mount nothing.
-				// This also makes the recursive default validation below pass.
-				selectedValue = f.Default
+			// A file field may declare an in-container path as its default
+			// (for example the Prometheus alert profile). The schema-default
+			// check must run before the local-file check: when the default is
+			// validated (recursively, or because no value was supplied), a
+			// host file that happens to exist at the same relative path must
+			// not be mistaken for an explicitly supplied local file, since
+			// that would bind-mount a file the user never chose and make the
+			// behavior depend on the CLI working directory.
+			if f.Default != nil && *selectedValue == *f.Default {
+				// Schema default: an in-container path, pass it through
+				// unchanged and mount nothing. This also makes the recursive
+				// default validation above pass.
 			} else {
-				return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
+				expandedValue, err := utils.ExpandFolder(*selectedValue, nil)
+				if err != nil {
+					return nil, err
+				}
+				if IsFile(*expandedValue) {
+					// An explicit local file is bind-mounted; the variable receives
+					// the in-container mount path.
+					if f.MountPath == nil || *f.MountPath == "" {
+						return nil, errors.New("mount path not set in schema")
+					}
+					selectedValue = expandedValue
+				} else {
+					return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
+				}
 			}
 		case Group:
 			// Group is a special metadata type used to define field grouping information.

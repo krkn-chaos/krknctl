@@ -125,6 +125,13 @@ func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCo
 
 			if field.Type != typing.File {
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
+			} else if field.Default != nil && *value == *field.Default {
+				// File fields with an in-container default path (e.g. alerts-path)
+				// export the path unchanged and mount nothing. Checked before
+				// the local-file test so a host file that happens to exist at
+				// the same relative path is never bind-mounted for a value the
+				// user did not explicitly supply.
+				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
 			} else if typing.IsFile(*value) {
 				// An explicit local file is bind-mounted and the variable points
 				// at the in-container mount path.
@@ -133,8 +140,6 @@ func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCo
 					environment[*field.Variable] = ParsedField{value: *field.MountPath, secret: field.Secret}
 				}
 			} else {
-				// File fields with an in-container default path (e.g. alerts-path)
-				// export the path unchanged and mount nothing.
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
 			}
 		}

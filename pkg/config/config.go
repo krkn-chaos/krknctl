@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/url"
+	"strings"
 
 	"github.com/krkn-chaos/krknctl/pkg/gpudetect"
 )
@@ -219,8 +220,16 @@ func (c *Config) GetAssistImageURIWithRegistryForGPU(registryURL string, assistR
 		repo = c.AssistRegistry
 	}
 
-	// Build image URI with custom registry
-	imageURI, err := url.JoinPath(registryURL, url.PathEscape(repo))
+	// Build image URI with custom registry.
+	// assistRepo may be a namespaced repository path (e.g. "team/assist"),
+	// so each path component is escaped separately: url.PathEscape would
+	// encode the "/" separators as %2F, producing an invalid OCI image
+	// reference (registry/team%2Fassist:tag) and failing pulls.
+	repoComponents := strings.Split(repo, "/")
+	for i, component := range repoComponents {
+		repoComponents[i] = url.PathEscape(component)
+	}
+	imageURI, err := url.JoinPath(registryURL, strings.Join(repoComponents, "/"))
 	if err != nil {
 		return "", err
 	}
