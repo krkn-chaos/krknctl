@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/krkn-chaos/krknctl/pkg/gpudetect"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -365,6 +366,19 @@ func TestGetAssistImageURIWithRegistry(t *testing.T) {
 	publicURI, publicGPUType, _ := config.GetAssistImageURI()
 	assert.Equal(t, publicURI, uri)
 	assert.Equal(t, publicGPUType, gpuType)
+}
+
+func TestCustomAssistRepositoryPath(t *testing.T) {
+	config := Config{AssistModelTagCPU: "cpu"}
+	const registry = "registry.example.com/mirror"
+	uri, err := config.GetAssistImageURIWithRegistryForGPU(registry, "team/tool", gpudetect.GPUTypeCPU)
+	assert.NoError(t, err)
+	assert.Equal(t, registry+"/team/tool:cpu", uri)
+
+	for _, repo := range []string{"../tool", "team/../tool"} {
+		_, err := config.GetAssistImageURIWithRegistryForGPU(registry, repo, gpudetect.GPUTypeCPU)
+		assert.Error(t, err)
+	}
 }
 
 func TestConfigBooleanLabelRegex(t *testing.T) {

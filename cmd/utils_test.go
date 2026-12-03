@@ -11,6 +11,8 @@ import (
 	krknctlutils "github.com/krkn-chaos/krknctl/pkg/utils"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -362,6 +364,20 @@ func TestGetLatest(t *testing.T) {
 
 func TestIsDeprecated(t *testing.T) {
 	config := getConfig(t)
+	marker := config.GithubReleaseAPIDeprecated
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.EscapedPath() {
+		case "/releases/tags/v0.9.1-beta":
+			_ = json.NewEncoder(w).Encode(GitHubRelease{Body: "Current release"})
+		case "/releases/tags/release%2Fv0.1.2-alpha":
+			_ = json.NewEncoder(w).Encode(GitHubRelease{Body: marker})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	config.GithubReleaseAPI = server.URL + "/releases/tags"
+
 	config.Version = "v0.9.1-beta"
 	deprecated, err := IsDeprecated(config)
 	assert.Nil(t, err)
@@ -371,10 +387,15 @@ func TestIsDeprecated(t *testing.T) {
 	deprecated, err = IsDeprecated(config)
 	assert.NotNil(t, err)
 	assert.Nil(t, deprecated)
-	config.Version = "v0.1.2-alpha"
+	config.Version = "release/v0.1.2-alpha"
 	deprecated, err = IsDeprecated(config)
 	assert.Nil(t, err)
 	assert.True(t, *deprecated)
+
+	config.Version = ".."
+	deprecated, err = IsDeprecated(config)
+	assert.ErrorContains(t, err, "invalid GitHub release tag")
+	assert.Nil(t, deprecated)
 }
 
 func TestParseArgValue(t *testing.T) {
