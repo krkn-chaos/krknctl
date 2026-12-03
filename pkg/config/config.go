@@ -108,7 +108,7 @@ func LoadConfig() (Config, error) {
 }
 
 func (c *Config) GetQuayImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
+	imageURI, err := url.JoinPath(c.QuayHost, url.PathEscape(c.QuayOrg), url.PathEscape(c.QuayScenarioRegistry))
 	if err != nil {
 		return "", err
 	}
@@ -116,7 +116,7 @@ func (c *Config) GetQuayImageURI() (string, error) {
 }
 
 func (c *Config) GetCustomDomainImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.CustomDomainHost, c.QuayOrg, c.QuayScenarioRegistry)
+	imageURI, err := url.JoinPath(c.CustomDomainHost, url.PathEscape(c.QuayOrg), url.PathEscape(c.QuayScenarioRegistry))
 	if err != nil {
 		return "", err
 	}
@@ -124,8 +124,8 @@ func (c *Config) GetCustomDomainImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayScenarioRegistry)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := url.JoinPath(apiBaseURL, url.PathEscape(c.QuayOrg), url.PathEscape(c.QuayScenarioRegistry))
 	if err != nil {
 		return "", err
 	}
@@ -133,7 +133,7 @@ func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
 }
 
 func (c *Config) GetVisualizeImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.VisualizeImageName)
+	imageURI, err := url.JoinPath(c.QuayHost, url.PathEscape(c.QuayOrg), url.PathEscape(c.VisualizeImageName))
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +141,7 @@ func (c *Config) GetVisualizeImageURI() (string, error) {
 }
 
 func (c *Config) GetDashboardImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.DashboardImageName)
+	imageURI, err := url.JoinPath(c.QuayHost, url.PathEscape(c.QuayOrg), url.PathEscape(c.DashboardImageName))
 	if err != nil {
 		return "", err
 	}
@@ -149,8 +149,8 @@ func (c *Config) GetDashboardImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayBaseImageRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayBaseImageRegistry)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := url.JoinPath(apiBaseURL, url.PathEscape(c.QuayOrg), url.PathEscape(c.QuayBaseImageRegistry))
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +171,7 @@ func (c *Config) GetAssistImageURI() (string, gpudetect.GPUType, error) {
 
 // GetAssistImageURIForGPU returns the assist container image URI for a specific GPU type
 func (c *Config) GetAssistImageURIForGPU(gpuType gpudetect.GPUType) (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.AssistRegistry)
+	imageURI, err := url.JoinPath(c.QuayHost, url.PathEscape(c.QuayOrg), url.PathEscape(c.AssistRegistry))
 	if err != nil {
 		return "", err
 	}
@@ -220,7 +220,7 @@ func (c *Config) GetAssistImageURIWithRegistryForGPU(registryURL string, assistR
 	}
 
 	// Build image URI with custom registry
-	imageURI, err := url.JoinPath(registryURL, repo)
+	imageURI, err := url.JoinPath(registryURL, url.PathEscape(repo))
 	if err != nil {
 		return "", err
 	}

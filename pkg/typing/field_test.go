@@ -606,6 +606,53 @@ func TestFieldFile(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// TestFieldFileContainerDefault covers file fields whose schema default is an
+// in-container path (e.g. the Prometheus alert profile). The default must pass
+// through untouched, while an explicitly supplied local file is still validated
+// and returned for mounting.
+func TestFieldFileContainerDefault(t *testing.T) {
+	fileField := `
+{
+	"name":"alerts-path",
+	"variable":"ALERTS_PATH",
+	"type":"file",
+	"default":"config/alerts.yaml",
+	"mount_path":"/home/krkn/alerts.yaml",
+	"required":"false"
+}
+`
+	var field InputField
+	err := json.Unmarshal([]byte(fileField), &field)
+	assert.Nil(t, err)
+
+	// No value: the container default passes through and nothing is mounted.
+	value, err := field.Validate(nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// Explicitly re-specifying the default behaves the same way.
+	defaultValue := "config/alerts.yaml"
+	value, err = field.Validate(&defaultValue)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// An explicit local file is validated and returned for mounting.
+	fileName := fmt.Sprintf("/tmp/okAlerts.%d.yaml", time.Now().Unix())
+	assert.Nil(t, os.WriteFile(fileName, []byte("alerts: []"), 0644))
+	defer os.Remove(fileName)
+	value, err = field.Validate(&fileName)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, fileName, *value)
+
+	// An explicit missing path is still rejected.
+	missing := "/tmp/does-not-exist-alerts.yaml"
+	_, err = field.Validate(&missing)
+	assert.NotNil(t, err)
+}
+
 func TestGroupField(t *testing.T) {
 	var field InputField
 	var err error
@@ -822,16 +869,16 @@ func TestMarshalJSON(t *testing.T) {
 
 	// Test with all fields populated
 	field := InputField{
-		Name:         &name,
-		Description:  &description,
-		Variable:     &variable,
-		Type:         Enum,
-		Default:      &defaultValue,
-		Separator:    &separator,
+		Name:          &name,
+		Description:   &description,
+		Variable:      &variable,
+		Type:          Enum,
+		Default:       &defaultValue,
+		Separator:     &separator,
 		AllowedValues: &allowedValues,
-		Required:     true,
-		MountPath:    &mountPath,
-		Secret:       false,
+		Required:      true,
+		MountPath:     &mountPath,
+		Secret:        false,
 	}
 
 	data, err := json.Marshal(&field)

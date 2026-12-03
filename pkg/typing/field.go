@@ -244,15 +244,23 @@ func (f *InputField) Validate(value *string) (*string, error) {
 				return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
 			}
 		case File:
-			var err error
-			selectedValue, err = utils.ExpandFolder(*selectedValue, nil)
+			expandedValue, err := utils.ExpandFolder(*selectedValue, nil)
 			if err != nil {
 				return nil, err
 			}
-			if IsFile(*selectedValue) {
+			if IsFile(*expandedValue) {
+				// An explicit local file is bind-mounted; the variable receives
+				// the in-container mount path.
 				if f.MountPath == nil || *f.MountPath == "" {
 					return nil, errors.New("mount path not set in schema")
 				}
+				selectedValue = expandedValue
+			} else if f.Default != nil && *selectedValue == *f.Default {
+				// A file field may declare an in-container path as its default
+				// (for example the Prometheus alert profile). That path is not
+				// a local file, so pass it through unchanged and mount nothing.
+				// This also makes the recursive default validation below pass.
+				selectedValue = f.Default
 			} else {
 				return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
 			}
