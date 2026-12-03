@@ -377,6 +377,14 @@ func TestIsDeprecated(t *testing.T) {
 	assert.True(t, *deprecated)
 }
 
+func TestIsDeprecatedRejectsTraversalVersion(t *testing.T) {
+	config := getConfig(t)
+	config.Version = "../other-release"
+	deprecated, err := IsDeprecated(config)
+	assert.Error(t, err)
+	assert.Nil(t, deprecated)
+}
+
 func TestParseArgValue(t *testing.T) {
 	tests := []struct {
 		name        string
