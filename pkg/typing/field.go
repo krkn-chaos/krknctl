@@ -35,6 +35,17 @@ type InputField struct {
 	Requires          *string `json:"requires,omitempty"`
 	MutuallyExcludes  *string `json:"mutually_excludes,omitempty"`
 	Secret            bool    `json:"secret,omitempty"`
+	// ClusterObject selects cluster suggestions without relying on the variable name.
+	// Examples: namespace_name, node_label_selector, pod_name, service_name,
+	// pvc_name, vmi_name, service_account_name, and pod_container_name.
+	// object_name and object_label_selector use ClusterObjectKindVariable.
+	ClusterObject *string `json:"cluster_object,omitempty"`
+	// ClusterObjectFormat is single (default), comma, list (JSON), or bracket_list.
+	// Dependency properties name other input variables in the same schema.
+	ClusterObjectFormat            *string `json:"cluster_object_format,omitempty"`
+	ClusterObjectNamespaceVariable *string `json:"cluster_object_namespace_variable,omitempty"`
+	ClusterObjectKindVariable      *string `json:"cluster_object_kind_variable,omitempty"`
+	ClusterObjectParentVariable    *string `json:"cluster_object_parent_variable,omitempty"`
 	// Group specifies the logical grouping for this field.
 	// Fields with the same Group value are related and should be presented together.
 	// When Type is "group", this field IS a group definition containing metadata;

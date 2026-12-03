@@ -811,6 +811,33 @@ func TestGroupTypeValidation(t *testing.T) {
 	assert.Equal(t, "group", result["type"])
 }
 
+func TestClusterObjectMetadataRoundTrip(t *testing.T) {
+	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":"node_label_selector","cluster_object_format":"comma","cluster_object_namespace_variable":"NAMESPACE","cluster_object_kind_variable":"OBJECT_TYPE","cluster_object_parent_variable":"POD_NAME"}`
+	var field InputField
+	if err := json.Unmarshal([]byte(input), &field); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(&field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output map[string]any
+	if err := json.Unmarshal(encoded, &output); err != nil {
+		t.Fatal(err)
+	}
+	for key, expected := range map[string]string{
+		"cluster_object":                    "node_label_selector",
+		"cluster_object_format":             "comma",
+		"cluster_object_namespace_variable": "NAMESPACE",
+		"cluster_object_kind_variable":      "OBJECT_TYPE",
+		"cluster_object_parent_variable":    "POD_NAME",
+	} {
+		if output[key] != expected {
+			t.Errorf("%s = %v, want %q", key, output[key], expected)
+		}
+	}
+}
+
 func TestMarshalJSON(t *testing.T) {
 	name := "test-field"
 	variable := "TEST_VAR"
@@ -822,16 +849,16 @@ func TestMarshalJSON(t *testing.T) {
 
 	// Test with all fields populated
 	field := InputField{
-		Name:         &name,
-		Description:  &description,
-		Variable:     &variable,
-		Type:         Enum,
-		Default:      &defaultValue,
-		Separator:    &separator,
+		Name:          &name,
+		Description:   &description,
+		Variable:      &variable,
+		Type:          Enum,
+		Default:       &defaultValue,
+		Separator:     &separator,
 		AllowedValues: &allowedValues,
-		Required:     true,
-		MountPath:    &mountPath,
-		Secret:       false,
+		Required:      true,
+		MountPath:     &mountPath,
+		Secret:        false,
 	}
 
 	data, err := json.Marshal(&field)
