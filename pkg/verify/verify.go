@@ -184,13 +184,10 @@ func (v *Verifier) VerifyImage(ctx context.Context, ref string) (VerifiedImage, 
 		RegistryClientOpts: ociOpts,
 	}
 
-	// Prefer the new sigstore bundle format (an OCI 1.1 referrer carrying a DSSE
-	// envelope), which cosign 2.6+/3.x emit by default and which the krkn-hub
-	// images now use. If such a bundle is attached it is authoritative: a
-	// definitive verified/untrusted result is returned and we never fall back to
-	// the legacy path. Only when no new-format bundle exists do we drop through
-	// to the legacy .sig/referrer verification below (for older images and the
-	// base image, which may still carry the legacy format).
+	// Prefer new-format image-signature bundles, which cosign 2.6+/3.x emit by
+	// default and which the krkn-hub images now use. Attestation-only referrers
+	// (for example SBOMs) do not establish image trust and do not block legacy
+	// .sig verification for images that still use the older signature format.
 	if vi, verified, nberr := v.verifyNewBundleFormat(ctx, ref, digest, co, nameOpts); nberr != nil {
 		return VerifiedImage{}, nberr
 	} else if verified {
@@ -249,11 +246,12 @@ func (v *Verifier) VerifyImage(ctx context.Context, ref string) (VerifiedImage, 
 // It returns:
 //
 //   - (vi, true, nil)  when a trusted key verifies an attached bundle;
-//   - (_, false, err)  when the image carries new-format bundles but none is
-//     trusted, or the registry could not be reached — a definitive result the
-//     caller must return verbatim;
-//   - (_, false, nil)  when no new-format bundle is attached, signalling the
-//     caller to fall back to the legacy verification path.
+//   - (_, false, err)  when the image carries a new-format image-signature
+//     bundle but none is trusted, or the registry could not be reached — a
+//     definitive result the caller must return verbatim;
+//   - (_, false, nil)  when no image-signature bundle is attached (including
+//     when only DSSE attestations are present), signalling the caller to fall
+//     back to the legacy verification path.
 //
 // The bundle verification uses key-based offline trust: with co.SigVerifier set
 // and IgnoreTlog true, cosign builds the trusted material from the public key
@@ -286,9 +284,19 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 	// loop's CheckOpts.
 	coCopy := *co
 	coCopy.NewBundleFormat = true
+	var sawMessageSignature bool
 	for _, sv := range v.verifiers {
 		coCopy.SigVerifier = sv
 		for _, b := range bundles {
+			// Image attestations (for example CycloneDX SBOMs) are DSSE
+			// envelopes. They may be signed by the same trusted key as the
+			// image, but they are not image signatures. Cosign's new bundle
+			// format stores `cosign sign` artifacts as message signatures, so
+			// only those may establish that an image is signed.
+			if b.GetMessageSignature() == nil {
+				continue
+			}
+			sawMessageSignature = true
 			if _, verr := cosign.VerifyNewBundle(ctx, &coCopy, artifactPolicy, b); verr == nil {
 				return VerifiedImage{
 					Reference:    ref,
@@ -298,10 +306,16 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 			}
 		}
 	}
+	if !sawMessageSignature {
+		// An SBOM or other DSSE attestation is not an image signature. Let the
+		// caller check a legacy signature instead of treating the attestation as
+		// a failed new-format image signature.
+		return VerifiedImage{}, false, nil
+	}
 
-	// New-format bundles are attached but none is signed by a trusted key: the
-	// image is signed, just not by us. This is definitive — fail closed rather
-	// than falling through to the legacy path and reporting "unsigned".
+	// A new-format image signature is attached but none is signed by a trusted
+	// key. This is definitive — fail closed rather than falling through to the
+	// legacy path and potentially accepting a different signature format.
 	return VerifiedImage{}, false, fmt.Errorf("%w: %q: no trusted key verified the attached signature bundle", ErrInvalidSignature, ref)
 }
 

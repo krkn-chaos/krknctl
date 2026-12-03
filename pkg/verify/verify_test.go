@@ -18,17 +18,24 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	v1static "github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	in_toto "github.com/in-toto/attestation/go/v1"
 	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
+	sgsign "github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/sigstore/sigstore/pkg/signature/payload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // newTestRegistry starts an in-memory OCI registry on the loopback interface.
@@ -37,11 +44,57 @@ import (
 // works against it unchanged.
 func newTestRegistry(t *testing.T) string {
 	t.Helper()
-	srv := httptest.NewServer(registry.New())
+	return newTestRegistryWithOptions(t)
+}
+
+func newTestRegistryWithReferrers(t *testing.T) string {
+	t.Helper()
+	return newTestRegistryWithOptions(t, registry.WithReferrersSupport(true))
+}
+
+func newTestRegistryWithOptions(t *testing.T, opts ...registry.Option) string {
+	t.Helper()
+	srv := httptest.NewServer(registry.New(opts...))
 	t.Cleanup(srv.Close)
 	u, err := url.Parse(srv.URL)
 	require.NoError(t, err)
 	return u.Host
+}
+
+// attachNewBundle signs and attaches a new-format Sigstore bundle to digest.
+// The returned public key is the PEM key trusted by the verifier in tests.
+func attachNewBundle(t *testing.T, digest name.Digest, content sgsign.Content, bundleContent string) []byte {
+	t.Helper()
+	keypair, err := sgsign.NewEphemeralKeypair(nil)
+	require.NoError(t, err)
+	publicKey, err := keypair.GetPublicKeyPem()
+	require.NoError(t, err)
+	bundle, err := sgsign.Bundle(content, keypair, sgsign.BundleOptions{})
+	require.NoError(t, err)
+	bundleBytes, err := protojson.Marshal(bundle)
+	require.NoError(t, err)
+	bundleMediaType, err := sgbundle.MediaTypeString("0.3")
+	require.NoError(t, err)
+	layer := v1static.NewLayer(bundleBytes, types.MediaType(bundleMediaType))
+	require.NoError(t, ociremote.WriteReferrer(digest, bundleMediaType, []v1.Layer{layer}, map[string]string{
+		"dev.sigstore.bundle.content": bundleContent,
+	}))
+	return []byte(publicKey)
+}
+
+func cyclonedxTestStatement(t *testing.T, digest name.Digest) []byte {
+	t.Helper()
+	statement := &in_toto.Statement{
+		Type: "https://in-toto.io/Statement/v1",
+		Subject: []*in_toto.ResourceDescriptor{{
+			Name:   "krkn",
+			Digest: map[string]string{"sha256": strings.TrimPrefix(digest.DigestStr(), "sha256:")},
+		}},
+		PredicateType: "https://cyclonedx.org/bom",
+	}
+	data, err := protojson.Marshal(statement)
+	require.NoError(t, err)
+	return data
 }
 
 // pushRandomImage pushes a fresh random image to ref and returns its digest.
@@ -106,6 +159,62 @@ func TestVerifyImage_Signed(t *testing.T) {
 	assert.Equal(t, digest.DigestStr(), res.DigestString)
 	assert.Contains(t, res.Digest, "@sha256:")
 	// The returned digest must pin the exact image we pushed.
+	assert.Equal(t, digest.Name(), res.Digest)
+}
+
+func TestVerifyImage_NewBundleMessageSignature(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:new-bundle-signature")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+
+	img, err := remote.Image(digest)
+	require.NoError(t, err)
+	manifest, err := img.RawManifest()
+	require.NoError(t, err)
+	publicKey := attachNewBundle(t, digest, &sgsign.PlainData{Data: manifest}, "message-signature")
+
+	res, err := VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{publicKey},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, digest.Name(), res.Digest)
+}
+
+func TestVerifyImage_DSSEAttestationAloneIsNotImageSignature(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:attestation-only")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+	publicKey := attachNewBundle(t, digest, &sgsign.DSSEData{
+		Data:        cyclonedxTestStatement(t, digest),
+		PayloadType: sgbundle.IntotoMediaType,
+	}, "dsse-envelope")
+
+	_, err = VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{publicKey},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnsigned)
+}
+
+func TestVerifyImage_DSSEAttestationDoesNotBlockLegacySignature(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:legacy-signature-with-attestation")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+
+	legacySigner, legacyPublicKey := ephemeralKey(t)
+	signImage(t, digest, legacySigner)
+	attestationPublicKey := attachNewBundle(t, digest, &sgsign.DSSEData{
+		Data:        cyclonedxTestStatement(t, digest),
+		PayloadType: sgbundle.IntotoMediaType,
+	}, "dsse-envelope")
+
+	res, err := VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{legacyPublicKey, attestationPublicKey},
+	})
+	require.NoError(t, err)
 	assert.Equal(t, digest.Name(), res.Digest)
 }
 
