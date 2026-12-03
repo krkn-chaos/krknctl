@@ -289,6 +289,14 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 	for _, sv := range v.verifiers {
 		coCopy.SigVerifier = sv
 		for _, b := range bundles {
+			// Image attestations (for example CycloneDX SBOMs) are DSSE
+			// envelopes. They may be signed by the same trusted key as the
+			// image, but they are not image signatures. Cosign's new bundle
+			// format stores `cosign sign` artifacts as message signatures, so
+			// only those may establish that an image is signed.
+			if b.GetMessageSignature() == nil {
+				continue
+			}
 			if _, verr := cosign.VerifyNewBundle(ctx, &coCopy, artifactPolicy, b); verr == nil {
 				return VerifiedImage{
 					Reference:    ref,
