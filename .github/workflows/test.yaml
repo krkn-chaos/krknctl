@@ -43,7 +43,13 @@ jobs:
             "https://quay.io/v2/auth?service=quay.io&scope=repository:rh_ee_tsebasti/krkn-private:pull,push&scope=repository:rh_ee_tsebasti/krkn-hub-private:pull,push" \
             -k)
           if ! jq -e '(.token | type == "string") and (.token | length > 0)' "$response_file" >/dev/null; then
-            quay_error=$(jq -r 'if type == "object" then (.error // .message // "response did not include a token") else "response is not a JSON object" end' "$response_file" 2>/dev/null || echo "response is not valid JSON")
+            quay_error=$(jq -r '
+              if type != "object" then "response is not a JSON object"
+              elif (.errors | type) == "array" then
+                [.errors[] | (((.code // "error") | tostring) + ": " + ((.message // .detail // "") | tostring))] | join("; ")
+              else (.error_description // .error // .message // .detail // ("response did not include a token; fields: " + (keys | join(", ")))) | tostring
+              end
+            ' "$response_file" 2>/dev/null || echo "response is not valid JSON")
             echo "::error::Quay token request failed (HTTP $http_status): $quay_error"
             exit 1
           fi
