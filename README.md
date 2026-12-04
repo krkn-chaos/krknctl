@@ -52,15 +52,17 @@ single component, such as an organisation or image name, must be non-empty and
 must not be `.` or `..` or contain `/`. Invalid values now return an error
 instead of being used to build a URI.
 
-Settings that represent a path can contain `/` to separate components. For
-example, nested repository names such as `team/assist` and the default Quay API
-path `api/v1/repository` are supported. Each component must still be non-empty
-and cannot be `.` or `..`. Components are escaped separately when the URI is
-built, so spaces and other reserved URL characters are percent-encoded.
+Settings that intentionally represent a path are split at `/`. For example,
+the custom-registry Assist repository can be `team/assist`, and the default
+Quay API path is `api/v1/repository`. Other image and repository name settings
+are single components and cannot contain `/`. Each component in a path must
+still be non-empty and cannot be `.` or `..`. Components are escaped separately
+when the URI is built, so spaces and other reserved URL characters are
+percent-encoded.
 
 These rules also apply to the repository path appended to a custom registry
 URL. Do not put a slash inside a single organisation or image-name value; use a
-path-valued setting when a nested repository is intended.
+path-valued setting where nested repository paths are supported.
 
 <br/>
 
