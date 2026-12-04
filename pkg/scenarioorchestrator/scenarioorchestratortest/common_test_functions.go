@@ -530,6 +530,24 @@ func CommonScenarioDetail(t *testing.T, so scenarioorchestrator.ScenarioOrchestr
 }
 
 func CommonAttachWait(t *testing.T, so scenarioorchestrator.ScenarioOrchestrator, conf krknctlconfig.Config) string {
+	env := map[string]string{
+		"END":         "10",
+		"EXIT_STATUS": "0",
+	}
+	quayProvider := quay.ScenarioProvider{
+		BaseScenarioProvider: provider.BaseScenarioProvider{
+			Config: conf,
+			Cache:  cache.NewCache(),
+		},
+	}
+	registryURI, err := conf.GetQuayImageURI()
+	assert.Nil(t, err)
+	scenario, err := quayProvider.GetScenarioDetail("failing-scenario", nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, scenario)
+	kubeconfig := prepareTestKubeconfigForOrchestrator(t, conf)
+	fmt.Println("KUBECONFIG PARSED -> " + *kubeconfig)
+
 	envuid := os.Getenv("USERID")
 	var uid *int = nil
 	if envuid != "" {
@@ -544,13 +562,18 @@ func CommonAttachWait(t *testing.T, so scenarioorchestrator.ScenarioOrchestrator
 	ctx, err := so.Connect(*socket)
 	assert.Nil(t, err)
 	assert.NotNil(t, ctx)
+
+	containerName := utils.GenerateContainerName(conf, scenario.Name, nil)
+	containerID, err := so.Run(registryURI+":"+scenario.Name, containerName, env, false, map[string]string{}, nil, ctx, nil, nil, nil, allowUnsignedInTests)
+	assert.Nil(t, err)
+	assert.NotNil(t, containerID)
+
 	testFilename := fmt.Sprintf("krknctl-attachwait-%d", time.Now().Unix())
 	testFilename = filepath.Clean(testFilename)
 	fmt.Println("FILE_NAME -> ", testFilename)
 	file, err := os.OpenFile(testFilename, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
 	assert.Nil(t, err)
-	containerID := CommonTestScenarioOrchestratorRunAttached(t, so, conf, 5)
-	_, err = so.AttachWait(&containerID, file, file, ctx)
+	_, err = so.AttachWait(containerID, file, file, ctx)
 	assert.Nil(t, err)
 	err = file.Close()
 	assert.Nil(t, err)
