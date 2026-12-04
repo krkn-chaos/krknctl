@@ -45,6 +45,27 @@ scenario. The `Signature` column reports one of:
 
 <br/>
 
+### Configuring custom image registries
+
+Image and Quay API URIs are built from URL path components. Values used as a
+single component, such as an organisation or image name, must be non-empty and
+must not be `.` or `..` or contain `/`. Invalid values now return an error
+instead of being used to build a URI.
+
+Settings that intentionally represent a path are split at `/`. For example,
+the custom-registry Assist repository can be `team/assist`, and the default
+Quay API path is `api/v1/repository`. Other image and repository name settings
+are single components and cannot contain `/`. Each component in a path must
+still be non-empty and cannot be `.` or `..`. Components are escaped separately
+when the URI is built, so spaces and other reserved URL characters are
+percent-encoded.
+
+These rules also apply to the repository path appended to a custom registry
+URL. Do not put a slash inside a single organisation or image-name value; use a
+path-valued setting where nested repository paths are supported.
+
+<br/>
+
 
 ## Documentation:
 

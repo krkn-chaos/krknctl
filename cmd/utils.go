@@ -470,7 +470,10 @@ func GetLatest(config config.Config) (*string, error) {
 }
 
 func IsDeprecated(config config.Config) (*bool, error) {
-	githubAPIURL, err := url.JoinPath(config.GithubReleaseAPI, config.Version)
+	if config.Version == "" || config.Version == "." || config.Version == ".." || strings.Contains(config.Version, "/") {
+		return nil, fmt.Errorf("invalid release version %q", config.Version)
+	}
+	githubAPIURL, err := url.JoinPath(config.GithubReleaseAPI, url.PathEscape(config.Version))
 	if err != nil {
 		return nil, err
 	}
