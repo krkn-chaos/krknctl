@@ -3,6 +3,7 @@ package utils
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/containers/podman/v5/pkg/bindings"
@@ -15,6 +16,7 @@ import (
 	"io/fs"
 	"k8s.io/client-go/tools/clientcmd"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -200,14 +202,73 @@ func GetSocketByContainerEnvironment(environment orchestatormodels.ContainerRunt
 			return &socket, nil
 		} else if runtime.GOOS == "darwin" {
 			home, _ := os.UserHomeDir()
-			socket := fmt.Sprintf(config.PodmanDarwinSocketTemplate, home)
-			return &socket, nil
+			return podmanDarwinSocket(config, home), nil
 		}
 		return nil, fmt.Errorf("could not determine container container runtime socket for podman")
 	case orchestatormodels.Both:
 		return nil, fmt.Errorf("%s invalid container environment", environment.String())
 	}
 	return nil, errors.New("invalid environment value")
+}
+
+// podmanMachineSocket returns the API socket of the running Podman machine.
+// It is a variable so tests can replace it.
+var podmanMachineSocket = podmanRunningMachineSocket
+
+// podmanDarwinSocket returns the Podman API socket on macOS. The socket under
+// the home folder is a link that Podman creates only when podman-mac-helper
+// (Docker compatibility mode) is installed; without the helper the running
+// machine's own API socket is the only one, so it is used when the link is
+// missing.
+func podmanDarwinSocket(config config.Config, home string) *string {
+	socket := fmt.Sprintf(config.PodmanDarwinSocketTemplate, home)
+	if _, err := os.Stat(strings.TrimPrefix(socket, "unix://")); err == nil {
+		return &socket
+	}
+	if path, err := podmanMachineSocket(); err == nil {
+		machineSocket := "unix://" + path
+		return &machineSocket
+	}
+	return &socket
+}
+
+// podmanCLITimeout bounds the podman commands that look up the machine
+// socket. The lookup runs before every command on macOS without
+// podman-mac-helper, so a podman CLI that hangs must not hold krknctl up.
+var podmanCLITimeout = 10 * time.Second
+
+// podmanRunningMachineSocket asks the podman CLI for the API socket of the
+// running Podman machine.
+func podmanRunningMachineSocket() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), podmanCLITimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "machine", "list", "--format", "json").Output() // #nosec G204 -- fixed podman argv
+	if err != nil {
+		return "", err
+	}
+	var machines []struct {
+		Name    string
+		Running bool
+	}
+	if err := json.Unmarshal(out, &machines); err != nil {
+		return "", err
+	}
+	for _, m := range machines {
+		if !m.Running {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimSpace(m.Name), "*")
+		out, err := exec.CommandContext(ctx, "podman", "machine", "inspect", "--format", "{{.ConnectionInfo.PodmanSocket.Path}}", name).Output() // #nosec G204 -- argv only, name from podman machine list
+		if err != nil {
+			return "", err
+		}
+		path := strings.TrimSpace(string(out))
+		if !filepath.IsAbs(path) {
+			return "", fmt.Errorf("podman machine %s reported no API socket", name)
+		}
+		return path, nil
+	}
+	return "", errors.New("no running podman machine")
 }
 
 func DetectContainerRuntime(config config.Config) (*orchestatormodels.ContainerRuntime, error) {
