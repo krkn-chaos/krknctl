@@ -32,6 +32,7 @@ jobs:
           go install github.com/gotesttools/gotestfmt/v2/cmd/gotestfmt@latest
           go install github.com/ctrf-io/go-ctrf-json-reporter/cmd/go-ctrf-json-reporter@latest
       - name: get quay token for private registry jwt unit tests
+        if: ${{ !github.event.pull_request.head.repo.fork }}
         env:
           QUAY_T_USERNAME: ${{secrets.QUAY_T_USERNAME}}
           QUAY_T_PASSWORD: ${{secrets.QUAY_T_PASSWORD}}
