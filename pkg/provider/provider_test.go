@@ -1,12 +1,14 @@
 package provider
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/krkn-chaos/krknctl/pkg/cache"
 	"github.com/krkn-chaos/krknctl/pkg/config"
 	"github.com/krkn-chaos/krknctl/pkg/provider/models"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type mockLayer struct {
@@ -24,6 +26,18 @@ func getTestProvider(t *testing.T) BaseScenarioProvider {
 		Config: cfg,
 		Cache:  cache.NewCache(),
 	}
+}
+
+func TestParseInputFieldsPreservesClusterObjectMetadata(t *testing.T) {
+	p := getTestProvider(t)
+	label := `LABEL krknctl.input_fields='[{"name":"container","variable":"CONTAINER","type":"string","cluster_object":{"source":"pod_container_name","namespace_variable":"NAMESPACE","parent_variable":"OBJECT_NAME","format":"comma"}}]'`
+
+	fields, err := p.ParseInputFields(label, false)
+	require.NoError(t, err)
+	require.Len(t, fields, 1)
+	encoded, err := json.Marshal(fields[0].ClusterObject)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"source":"pod_container_name","namespace_variable":"NAMESPACE","parent_variable":"OBJECT_NAME","format":"comma"}`, string(encoded))
 }
 
 func TestPopulateBooleanLabels_BothTrue(t *testing.T) {

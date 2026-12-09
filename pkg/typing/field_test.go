@@ -812,7 +812,7 @@ func TestGroupTypeValidation(t *testing.T) {
 }
 
 func TestClusterObjectMetadataRoundTrip(t *testing.T) {
-	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":"node_label_selector","cluster_object_format":"comma","cluster_object_namespace_variable":"NAMESPACE","cluster_object_kind_variable":"OBJECT_TYPE","cluster_object_parent_variable":"POD_NAME"}`
+	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":{"source":"object_name","kind_variable":"OBJECT_TYPE","namespace_variable":"NAMESPACE","format":"bracket_list"}}`
 	var field InputField
 	if err := json.Unmarshal([]byte(input), &field); err != nil {
 		t.Fatal(err)
@@ -825,16 +825,34 @@ func TestClusterObjectMetadataRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(encoded, &output); err != nil {
 		t.Fatal(err)
 	}
-	for key, expected := range map[string]string{
-		"cluster_object":                    "node_label_selector",
-		"cluster_object_format":             "comma",
-		"cluster_object_namespace_variable": "NAMESPACE",
-		"cluster_object_kind_variable":      "OBJECT_TYPE",
-		"cluster_object_parent_variable":    "POD_NAME",
+	assert.Equal(t, map[string]any{
+		"source":             "object_name",
+		"kind_variable":      "OBJECT_TYPE",
+		"namespace_variable": "NAMESPACE",
+		"format":             "bracket_list",
+	}, output["cluster_object"])
+	for _, key := range []string{"cluster_object_format", "cluster_object_namespace_variable", "cluster_object_kind_variable", "cluster_object_parent_variable"} {
+		assert.NotContains(t, output, key)
+	}
+}
+
+func TestClusterObjectMetadataRejectsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		clusterObject string
+	}{
+		{"missing source", `{}`},
+		{"blank source", `{"source":" "}`},
+		{"invalid format", `{"source":"pod_name","format":"yaml"}`},
+		{"legacy string", `"pod_name"`},
 	} {
-		if output[key] != expected {
-			t.Errorf("%s = %v, want %q", key, output[key], expected)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":` + tc.clusterObject + `}`
+			var field InputField
+			if err := json.Unmarshal([]byte(input), &field); err == nil {
+				t.Fatal("expected invalid cluster_object metadata to fail")
+			}
+		})
 	}
 }
 
