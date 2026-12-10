@@ -136,10 +136,7 @@ func CommonTestScenarioOrchestratorRun(t *testing.T, so scenarioorchestrator.Sce
 	if os.Getenv("CI_FORK_PR") == "false" {
 		quayToken := os.Getenv("QUAY_TOKEN")
 		if quayToken == "" || quayToken == "null" {
-			// The CI token-fetch step yields the literal string "null" when the
-			// quay credentials are expired or rejected; running the pull would
-			// only fail with "Invalid bearer token format".
-			t.Log("skipping quay private registry token test: QUAY_TOKEN not available (expired or invalid credentials)")
+			t.Fatal("QUAY_TOKEN is required for the private registry token test on non-fork PRs")
 		} else {
 			pr = providermodels.RegistryV2{
 				RegistryURL:        "quay.io",

@@ -633,12 +633,12 @@ func TestFieldFileContainerDefault(t *testing.T) {
 	assert.NotNil(t, value)
 	assert.Equal(t, "config/alerts.yaml", *value)
 
-	// Explicitly re-specifying the default behaves the same way.
+	// Explicitly re-specifying the default behaves the same way when no local file exists.
 	defaultValue := "config/alerts.yaml"
 	value, err = field.Validate(&defaultValue)
 	assert.Nil(t, err)
 	assert.NotNil(t, value)
-	assert.Equal(t, "config/alerts.yaml", *value)
+	assert.Equal(t, defaultValue, *value)
 
 	// An explicit local file is validated and returned for mounting.
 	fileName := fmt.Sprintf("/tmp/okAlerts.%d.yaml", time.Now().Unix())
@@ -689,12 +689,12 @@ func TestFieldFileContainerDefaultHostFileCollision(t *testing.T) {
 	assert.NotNil(t, value)
 	assert.Equal(t, "config/alerts.yaml", *value)
 
-	// Explicitly re-specifying the default behaves the same way.
+	// Explicitly choosing the same path mounts the local file instead.
 	defaultValue := "config/alerts.yaml"
 	value, err = field.Validate(&defaultValue)
 	assert.Nil(t, err)
 	assert.NotNil(t, value)
-	assert.Equal(t, "config/alerts.yaml", *value)
+	assert.Equal(t, filepath.Join(tmpDir, defaultValue), *value)
 
 	// An explicit local file is still resolved to its absolute path for
 	// mounting, even with the colliding host file present.

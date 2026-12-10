@@ -22,8 +22,9 @@ type FormPromptItem struct {
 // FormResult represents the collected values from the form
 // Values maps InputField.Variable (environment variable name) to validated value
 type FormResult struct {
-	Values map[string]*string // Variable name (env var) -> validated value
-	Errors []error            // Any validation errors that occurred
+	Values       map[string]*string // Variable name (env var) -> validated value
+	UsedDefaults map[string]bool    // File values accepted from the schema default
+	Errors       []error            // Any validation errors that occurred
 }
 
 // Form represents a collection of form prompt items
@@ -67,8 +68,9 @@ func NewForm(fields []typing.InputField, predefinedValues map[string]*string) *F
 // Run executes the form, collecting input from the user
 func (f *Form) Run() (*FormResult, error) {
 	result := &FormResult{
-		Values: make(map[string]*string),
-		Errors: make([]error, 0),
+		Values:       make(map[string]*string),
+		UsedDefaults: make(map[string]bool),
+		Errors:       make([]error, 0),
 	}
 
 	// Process required fields first
@@ -152,8 +154,12 @@ func (f *Form) processItem(item FormPromptItem, result *FormResult) error {
 		if hasDefault {
 			// Show default value in brackets
 			prompt = promptui.Prompt{
-				Label:   fmt.Sprintf("%s [%s]", label, defaultValue),
-				Default: defaultValue,
+				Label: fmt.Sprintf("%s [%s]", label, defaultValue),
+			}
+			// File prompts must leave the input blank so pressing Enter can be
+			// distinguished from explicitly typing a local file at that path.
+			if field.Type != typing.File {
+				prompt.Default = defaultValue
 			}
 		} else {
 			prompt = promptui.Prompt{
@@ -181,19 +187,7 @@ func (f *Form) processItem(item FormPromptItem, result *FormResult) error {
 			return fmt.Errorf("failed to read input: %w", err)
 		}
 
-		// If input is empty and we have a default, use the default
-		var valueToValidate *string
-		if strings.TrimSpace(input) == "" && hasDefault {
-			valueToValidate = &defaultValue
-		} else if strings.TrimSpace(input) != "" {
-			trimmed := strings.TrimSpace(input)
-			valueToValidate = &trimmed
-		} else {
-			valueToValidate = nil
-		}
-
-		// Validate the value
-		validatedValue, err := field.Validate(valueToValidate)
+		validatedValue, usedDefault, err := validateFormInput(field, input, defaultValue, hasDefault)
 		if err != nil {
 			// Show validation error in red and ask again
 			fmt.Printf("%s %v\n", color.New(color.FgRed).Sprint("❌ Validation error:"), err)
@@ -202,10 +196,29 @@ func (f *Form) processItem(item FormPromptItem, result *FormResult) error {
 
 		// Store the validated value using Variable (environment variable name) as key
 		result.Values[*field.Variable] = validatedValue
+		result.UsedDefaults[*field.Variable] = usedDefault
 		break
 	}
 
 	return nil
+}
+
+// validateFormInput keeps the origin of file defaults separate from values
+// explicitly entered by the user, even when their path text is identical.
+func validateFormInput(field *typing.InputField, input, defaultValue string, hasDefault bool) (*string, bool, error) {
+	trimmed := strings.TrimSpace(input)
+	usedDefault := field.Type == typing.File && trimmed == "" &&
+		field.Default != nil && defaultValue == *field.Default
+	var valueToValidate *string
+	if usedDefault {
+		valueToValidate = nil
+	} else if trimmed == "" && hasDefault {
+		valueToValidate = &defaultValue
+	} else if trimmed != "" {
+		valueToValidate = &trimmed
+	}
+	validatedValue, err := field.Validate(valueToValidate)
+	return validatedValue, usedDefault, err
 }
 
 // PrintSummary prints a summary of the collected form values

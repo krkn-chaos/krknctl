@@ -521,7 +521,7 @@ func executeScenario(scenarioName string, scenarioDetail *models.ScenarioDetail,
 						secret: field.Secret,
 					}
 					environment[*field.Variable] = value
-				} else if field.Default != nil && value == *field.Default {
+				} else if formResult.UsedDefaults[*field.Variable] {
 					// File field with an in-container default path: export the
 					// path unchanged and mount nothing. Checked before the
 					// local-file test so a host file that happens to exist at
@@ -567,7 +567,7 @@ func executeScenario(scenarioName string, scenarioDetail *models.ScenarioDetail,
 						secret: field.Secret,
 					}
 					environment[*field.Variable] = value
-				} else if field.Default != nil && value == *field.Default {
+				} else if formResult.UsedDefaults[*field.Variable] {
 					// File field with an in-container default path: export the
 					// path unchanged and mount nothing. Checked before the
 					// local-file test so a host file that happens to exist at

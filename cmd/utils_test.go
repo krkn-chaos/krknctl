@@ -272,6 +272,20 @@ func TestParseFlagsFileContainerDefault(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, mountPath, (*environment)[variable].value)
 	assert.Equal(t, mountPath, (*volumes)[fileName])
+
+	// A flag naming a host file at the default's relative path must mount it.
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultValue), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+	environment, volumes, err = ParseFlags(detail, nil, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, defaultValue, (*environment)[variable].value)
+	assert.Empty(t, *volumes)
+	environment, volumes, err = ParseFlags(detail, []string{"--" + fieldName, defaultValue}, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, mountPath, (*environment)[variable].value)
+	assert.Equal(t, mountPath, (*volumes)[filepath.Join(tmpDir, defaultValue)])
 }
 
 func TestParsePrivateFlags(t *testing.T) {

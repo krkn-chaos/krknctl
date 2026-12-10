@@ -4,11 +4,36 @@
 package forms
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/krkn-chaos/krknctl/pkg/typing"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestValidateFormInputFileDefaultCollision(t *testing.T) {
+	defaultPath := "config/alerts.yaml"
+	field := createTestField("alerts-path", "ALERTS_PATH", typing.File, false)
+	field.Default = &defaultPath
+	mountPath := "/home/krkn/alerts.yaml"
+	field.MountPath = &mountPath
+
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultPath), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+
+	value, usedDefault, err := validateFormInput(&field, "", defaultPath, true)
+	assert.NoError(t, err)
+	assert.True(t, usedDefault)
+	assert.Equal(t, defaultPath, *value)
+
+	value, usedDefault, err = validateFormInput(&field, defaultPath, defaultPath, true)
+	assert.NoError(t, err)
+	assert.False(t, usedDefault)
+	assert.Equal(t, filepath.Join(tmpDir, defaultPath), *value)
+}
 
 // Helper function to create string pointers
 func stringPtr(s string) *string {

@@ -325,10 +325,11 @@ func (f *InputField) Validate(value *string) (*string, error) {
 			// not be mistaken for an explicitly supplied local file, since
 			// that would bind-mount a file the user never chose and make the
 			// behavior depend on the CLI working directory.
-			if f.Default != nil && *selectedValue == *f.Default {
+			if f.Default != nil && selectedValue == f.Default {
 				// Schema default: an in-container path, pass it through
-				// unchanged and mount nothing. This also makes the recursive
-				// default validation above pass.
+				// unchanged and mount nothing. Compare the value's origin, not
+				// its text, so an explicitly supplied host file with the same
+				// path can still be mounted.
 			} else {
 				expandedValue, err := utils.ExpandFolder(*selectedValue, nil)
 				if err != nil {
@@ -341,7 +342,7 @@ func (f *InputField) Validate(value *string) (*string, error) {
 						return nil, errors.New("mount path not set in schema")
 					}
 					selectedValue = expandedValue
-				} else {
+				} else if f.Default == nil || *selectedValue != *f.Default {
 					return nil, errors.New("file `" + *selectedValue + "` is not a file or is not accessible")
 				}
 			}
