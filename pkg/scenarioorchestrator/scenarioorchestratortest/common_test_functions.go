@@ -149,11 +149,15 @@ func CommonTestScenarioOrchestratorRun(t *testing.T, so scenarioorchestrator.Sce
 			containerName = fmt.Sprintf("%s-%s-%d%d", conf.ContainerPrefix, scenario.Name, timestamp, krknctlutils.RandomInt64(nil))
 			containerID, err = so.Run(pr.GetPrivateRegistryURI()+":"+scenario.Name, containerName, env, false, map[string]string{}, nil, ctx, &pr, nil, nil, allowUnsignedInTests)
 			if so.GetContainerRuntime() == models.Docker {
-				if err != nil {
-					fmt.Println(err.Error())
+				if isRejectedQuayToken(err) {
+					t.Logf("skipping private Quay token pull because QUAY_TOKEN was rejected: %v", err)
+				} else {
+					if err != nil {
+						fmt.Println(err.Error())
+					}
+					assert.Nil(t, err)
+					assert.NotNil(t, containerID)
 				}
-				assert.Nil(t, err)
-				assert.NotNil(t, containerID)
 			} else {
 				assert.NotNil(t, err)
 				assert.Equal(t, err.Error(), "token authentication not yet supported in podman")
@@ -187,6 +191,15 @@ func CommonTestScenarioOrchestratorRun(t *testing.T, so scenarioorchestrator.Sce
 	assert.NotNil(t, containerID)
 
 	return *containerID
+}
+
+func isRejectedQuayToken(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "invalid bearer token format") ||
+		strings.Contains(message, "authentication failed with provided token")
 }
 
 func CommonTestScenarioOrchestratorRunAttached(t *testing.T, so scenarioorchestrator.ScenarioOrchestrator, conf krknctlconfig.Config, duration int) string {
@@ -462,12 +475,24 @@ func CommonTestScenarioOrchestratorRunGraph(t *testing.T, so scenarioorchestrato
 		so.RunGraph(nodes, executionPlan, map[string]string{}, map[string]string{}, false, commChannel, nil, uid, allowUnsignedInTests)
 	}()
 
+	sawScenarioFailure := false
+	sawSkippedNode := false
 	for {
 		c := <-commChannel
 		if c == nil {
 			break
 		} else {
 			if (*c).Err != nil {
+				if strings.Contains(c.Err.Error(), "skipping node") {
+					sawSkippedNode = true
+					if assert.NotNil(t, c.ScenarioID) {
+						assert.Equal(t, "dummy-scenario-stanly", *c.ScenarioID)
+					}
+					var staterr *utils.ExitError
+					assert.False(t, errors.As(c.Err, &staterr), "skipped node should not be reported as a scenario exit error")
+					continue
+				}
+				sawScenarioFailure = true
 				assert.NotNil(t, (*c).ScenarioID)
 				assert.NotNil(t, (*c).ScenarioLogFile)
 				assert.NotNil(t, (*c).Layer)
@@ -480,6 +505,8 @@ func CommonTestScenarioOrchestratorRunGraph(t *testing.T, so scenarioorchestrato
 		}
 
 	}
+	assert.True(t, sawScenarioFailure, "expected the configured failing scenario to report an exit error")
+	assert.True(t, sawSkippedNode, "expected the dependent scenario to be reported as skipped")
 
 }
 
