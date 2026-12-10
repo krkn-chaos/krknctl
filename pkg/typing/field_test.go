@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNumberField(t *testing.T) {
@@ -836,6 +837,30 @@ func TestClusterObjectMetadataRoundTrip(t *testing.T) {
 	}
 }
 
+func TestClusterObjectMetadataLegacyInputNormalizes(t *testing.T) {
+	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":"object_name","cluster_object_kind_variable":"OBJECT_TYPE","cluster_object_namespace_variable":"NAMESPACE","cluster_object_parent_variable":"POD_NAME","cluster_object_format":"bracket_list"}`
+	var field InputField
+	require.NoError(t, json.Unmarshal([]byte(input), &field))
+	require.NotNil(t, field.ClusterObject)
+	assert.Equal(t, "object_name", field.ClusterObject.Source)
+	assert.Equal(t, "OBJECT_TYPE", *field.ClusterObject.KindVariable)
+	assert.Equal(t, "NAMESPACE", *field.ClusterObject.NamespaceVariable)
+	assert.Equal(t, "POD_NAME", *field.ClusterObject.ParentVariable)
+	assert.Equal(t, "bracket_list", *field.ClusterObject.Format)
+
+	encoded, err := json.Marshal(&field)
+	require.NoError(t, err)
+	var output map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &output))
+	assert.Equal(t, map[string]any{
+		"source": "object_name", "kind_variable": "OBJECT_TYPE", "namespace_variable": "NAMESPACE",
+		"parent_variable": "POD_NAME", "format": "bracket_list",
+	}, output["cluster_object"])
+	for _, key := range []string{"cluster_object_kind_variable", "cluster_object_namespace_variable", "cluster_object_parent_variable", "cluster_object_format"} {
+		assert.NotContains(t, output, key)
+	}
+}
+
 func TestClusterObjectMetadataRejectsInvalidValues(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -844,7 +869,6 @@ func TestClusterObjectMetadataRejectsInvalidValues(t *testing.T) {
 		{"missing source", `{}`},
 		{"blank source", `{"source":" "}`},
 		{"invalid format", `{"source":"pod_name","format":"yaml"}`},
-		{"legacy string", `"pod_name"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":` + tc.clusterObject + `}`

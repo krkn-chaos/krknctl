@@ -82,11 +82,12 @@ func (f *InputField) MarshalJSON() ([]byte, error) {
 func (f *InputField) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		*alias
-		Name     *string `json:"name"`
-		Type     *string `json:"type"`
-		Variable *string `json:"variable"`
-		Required *string `json:"required"`
-		Secret   *string `json:"secret"` // #nosec G117 -- metadata flag, not a hardcoded secret
+		Name          *string         `json:"name"`
+		Type          *string         `json:"type"`
+		Variable      *string         `json:"variable"`
+		Required      *string         `json:"required"`
+		Secret        *string         `json:"secret"` // #nosec G117 -- metadata flag, not a hardcoded secret
+		ClusterObject json.RawMessage `json:"cluster_object"`
 	}{alias: (*alias)(f)}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -96,6 +97,35 @@ func (f *InputField) UnmarshalJSON(data []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	f.ClusterObject = nil
+	if value := aux.ClusterObject; len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] == '"' {
+			// Published image labels may still use the string and top-level options.
+			var source string
+			if err := json.Unmarshal(value, &source); err != nil {
+				return err
+			}
+			var legacy struct {
+				KindVariable      *string `json:"cluster_object_kind_variable"`
+				NamespaceVariable *string `json:"cluster_object_namespace_variable"`
+				ParentVariable    *string `json:"cluster_object_parent_variable"`
+				Format            *string `json:"cluster_object_format"`
+			}
+			if err := json.Unmarshal(data, &legacy); err != nil {
+				return err
+			}
+			f.ClusterObject = &ClusterObjectMetadata{
+				Source: source, KindVariable: legacy.KindVariable, NamespaceVariable: legacy.NamespaceVariable,
+				ParentVariable: legacy.ParentVariable, Format: legacy.Format,
+			}
+		} else {
+			var metadata ClusterObjectMetadata
+			if err := json.Unmarshal(value, &metadata); err != nil {
+				return err
+			}
+			f.ClusterObject = &metadata
+		}
 	}
 	temp := make(map[string]string)
 	for _, key := range []string{"type", "variable", "name", "required", "secret", "group"} {
