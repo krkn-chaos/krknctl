@@ -192,8 +192,16 @@ func (v *Verifier) VerifyImage(ctx context.Context, ref string) (VerifiedImage, 
 	// default and which the krkn-hub images now use. Attestation-only referrers
 	// (for example SBOMs) do not establish image trust and do not block legacy
 	// .sig verification for images that still use the older signature format.
+	var bundleVerifyErr error
 	if vi, verified, nberr := v.verifyNewBundleFormat(ctx, ref, digest, co, nameOpts); nberr != nil {
-		return VerifiedImage{}, nberr
+		if errors.Is(nberr, ErrInvalidSignature) {
+			// Trust is established by any valid signature format. Keep checking
+			// legacy signatures in case one of them is trusted; if none verifies,
+			// preserve this invalid-signature result instead of reporting unsigned.
+			bundleVerifyErr = nberr
+		} else {
+			return VerifiedImage{}, nberr
+		}
 	} else if verified {
 		return vi, nil
 	}
@@ -235,6 +243,9 @@ func (v *Verifier) VerifyImage(ctx context.Context, ref string) (VerifiedImage, 
 	if registryErr != nil {
 		return VerifiedImage{}, fmt.Errorf("%w: fetching signatures for %q: %v", ErrRegistryUnreachable, ref, registryErr)
 	}
+	if bundleVerifyErr != nil {
+		return VerifiedImage{}, bundleVerifyErr
+	}
 
 	return VerifiedImage{}, classifyVerifyError(ref, sawSignatures, lastErr)
 }
@@ -251,8 +262,8 @@ func (v *Verifier) VerifyImage(ctx context.Context, ref string) (VerifiedImage, 
 //
 //   - (vi, true, nil)  when a trusted key verifies an attached bundle;
 //   - (_, false, err)  when the image carries a new-format image-signature
-//     bundle but none is trusted, or the registry could not be reached — a
-//     definitive result the caller must return verbatim;
+//     bundle but none is trusted, or the registry could not be reached; the
+//     caller may still check legacy signatures before returning a trust error;
 //   - (_, false, nil)  when no image-signature bundle is attached (including
 //     when only DSSE attestations are present), signalling the caller to fall
 //     back to the legacy verification path.
@@ -316,9 +327,9 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 		return VerifiedImage{}, false, nil
 	}
 
-	// A new-format image signature is attached but none is signed by a trusted
-	// key. This is definitive — fail closed rather than falling through to the
-	// legacy path and potentially accepting a different signature format.
+	// A new-format image signature is attached but none verifies with a trusted
+	// key. Return an invalid-signature error; VerifyImage still checks legacy
+	// signatures because any trusted signature format is sufficient for trust.
 	return VerifiedImage{}, false, fmt.Errorf("%w: %q: no trusted key verified the attached signature bundle", ErrInvalidSignature, ref)
 }
 

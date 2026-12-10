@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -237,6 +238,10 @@ func TestVerifyImage_NewBundleDSSECosignSignatureWrongKey(t *testing.T) {
 }
 
 func TestVerifyImage_OfficialKrknHubMultiarchImage(t *testing.T) {
+	if os.Getenv("KRKN_VERIFY_LIVE_REGISTRY") != "1" {
+		t.Skip("set KRKN_VERIFY_LIVE_REGISTRY=1 to run the official-image registry integration test")
+	}
+	// Run with: KRKN_VERIFY_LIVE_REGISTRY=1 CGO_ENABLED=0 go test -tags containers_image_openpgp ./pkg/verify -run TestVerifyImage_OfficialKrknHubMultiarchImage
 	// Pin the official node-cpu-hog image so this integration test verifies the
 	// same immutable artifact even if the upstream tag is later republished.
 	const ref = "containers.krkn-chaos.dev/krkn-chaos/krkn-hub-multiarch@sha256:9df16335084b55576aed1bff2570207e4f780b6c5498c2ca2d3b13500ced0afe"
@@ -283,6 +288,26 @@ func TestVerifyImage_DSSEAttestationDoesNotBlockLegacySignature(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, digest.Name(), res.Digest)
+}
+
+func TestVerifyImage_UntrustedDSSESignatureDoesNotBlockTrustedLegacySignature(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:trusted-legacy-with-untrusted-dsse-signature")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+
+	legacySigner, legacyPublicKey := ephemeralKey(t)
+	signImage(t, digest, legacySigner)
+	attachNewBundle(t, digest, &sgsign.DSSEData{
+		Data:        cosignSignTestStatement(t, digest),
+		PayloadType: sgbundle.IntotoMediaType,
+	}, "dsse-envelope")
+
+	result, err := VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{legacyPublicKey},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, digest.Name(), result.Digest)
 }
 
 func TestVerifyImage_Unsigned(t *testing.T) {
