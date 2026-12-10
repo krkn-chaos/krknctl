@@ -13,6 +13,8 @@ import (
 	"github.com/krkn-chaos/krknctl/pkg/gpudetect"
 )
 
+const TriggerNodeTag = "trigger"
+
 type Config struct {
 	Version                          string `json:"version"`
 	QuayHost                         string `json:"quay_host"`
@@ -74,10 +76,10 @@ type Config struct {
 	AssistContainerPrefix            string `json:"assist_container_prefix"`
 	AssistServicePort                string `json:"assist_service_port"`
 	AssistHealthEndpoint             string `json:"assist_health_endpoint"`
-	AssistQueryEndpoint              string `json:"assist_query_endpoint"`
-	AssistHost                       string `json:"assist_host"`
 	AssistHealthMaxRetries           int    `json:"assist_health_max_retries"`
 	AssistHealthRetryIntervalSeconds int    `json:"assist_health_retry_interval_seconds"`
+	AssistQueryEndpoint              string `json:"assist_query_endpoint"`
+	AssistHost                       string `json:"assist_host"`
 	AssistQueryMaxResults            int    `json:"assist_query_max_results"`
 	VisualizeImageName               string `json:"visualize_image_name"`
 	VisualizeImageTag                string `json:"visualize_image_tag"`
@@ -164,6 +166,16 @@ func (c *Config) GetDashboardImageURI() (string, error) {
 		return "", err
 	}
 	return imageURI + ":" + c.DashboardImageTag, nil
+}
+
+// GetTriggerNodeImageURI returns the trigger node image from the scenario
+// registry.
+func (c *Config) GetTriggerNodeImageURI() (string, error) {
+	imageURI, err := joinPathSegments(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
+	if err != nil {
+		return "", err
+	}
+	return imageURI + ":" + TriggerNodeTag, nil
 }
 
 func (c *Config) GetQuayBaseImageRepositoryAPIURI() (string, error) {
