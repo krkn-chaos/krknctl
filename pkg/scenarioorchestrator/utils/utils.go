@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/containers/podman/v5/pkg/bindings"
+	"github.com/containers/podman/v5/pkg/machine/define"
+	machineenv "github.com/containers/podman/v5/pkg/machine/env"
+	"github.com/containers/podman/v5/pkg/machine/vmconfigs"
 	images "github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"github.com/krkn-chaos/krknctl/pkg/config"
@@ -200,14 +203,74 @@ func GetSocketByContainerEnvironment(environment orchestatormodels.ContainerRunt
 			return &socket, nil
 		} else if runtime.GOOS == "darwin" {
 			home, _ := os.UserHomeDir()
-			socket := fmt.Sprintf(config.PodmanDarwinSocketTemplate, home)
-			return &socket, nil
+			return podmanDarwinSocket(config, home), nil
 		}
 		return nil, fmt.Errorf("could not determine container container runtime socket for podman")
 	case orchestatormodels.Both:
 		return nil, fmt.Errorf("%s invalid container environment", environment.String())
 	}
 	return nil, errors.New("invalid environment value")
+}
+
+// podmanMachineSocket returns the API socket of the running Podman machine.
+// It is a variable so tests can replace it.
+var podmanMachineSocket = podmanRunningMachineSocket
+
+// podmanDarwinSocket returns the Podman API socket on macOS. The socket under
+// the home folder is a link that Podman creates only when podman-mac-helper
+// (Docker compatibility mode) is installed; without the helper the running
+// machine's own API socket is the only one, so it is used when the link is
+// missing.
+func podmanDarwinSocket(config config.Config, home string) *string {
+	socket := fmt.Sprintf(config.PodmanDarwinSocketTemplate, home)
+	if _, err := os.Stat(strings.TrimPrefix(socket, "unix://")); err == nil {
+		return &socket
+	}
+	if path, err := podmanMachineSocket(); err == nil {
+		machineSocket := "unix://" + path
+		return &machineSocket
+	}
+	return &socket
+}
+
+// podmanRunningMachineSocket returns the API socket of the running Podman
+// machine. It reads the machine configs and asks each machine's provider for
+// its state, as `podman machine list` and `podman machine inspect` do.
+func podmanRunningMachineSocket() (string, error) {
+	// Loading the machine dirs creates Podman's machine folders, so look only
+	// when Podman has made them: a Mac without Podman is left untouched.
+	confDir, err := machineenv.ConfDirPrefix()
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(confDir); err != nil {
+		return "", err
+	}
+	for _, provider := range podmanMachineProviders() {
+		dirs, err := machineenv.GetMachineDirs(provider.VMType())
+		if err != nil {
+			return "", err
+		}
+		machines, err := vmconfigs.LoadMachinesInDir(dirs)
+		if err != nil {
+			return "", err
+		}
+		for _, mc := range machines {
+			state, err := provider.State(mc, false)
+			if err != nil {
+				return "", err
+			}
+			if state != define.Running {
+				continue
+			}
+			socket, err := mc.APISocket()
+			if err != nil {
+				return "", err
+			}
+			return socket.GetPath(), nil
+		}
+	}
+	return "", errors.New("no running podman machine")
 }
 
 func DetectContainerRuntime(config config.Config) (*orchestatormodels.ContainerRuntime, error) {

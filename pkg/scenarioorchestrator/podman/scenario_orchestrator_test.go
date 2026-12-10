@@ -140,7 +140,10 @@ func TestScenarioOrchestrator_Podman_GetContainerRuntimeSocket(t *testing.T) {
 		home, err := operating_system.UserHomeDir()
 		assert.Nil(t, err)
 		assert.NotNil(t, home)
-		assert.Equal(t, fmt.Sprintf(config.PodmanDarwinSocketTemplate, home), *socket)
+		// without podman-mac-helper the running machine's API socket is used instead
+		if !strings.HasSuffix(*socket, "-api.sock") {
+			assert.Equal(t, fmt.Sprintf(config.PodmanDarwinSocketTemplate, home), *socket)
+		}
 	case "linux":
 		assert.Equal(t, fmt.Sprintf(config.PodmanLinuxSocketTemplate, *uid), *socket)
 	default:
