@@ -3,10 +3,12 @@ package utils
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/containers/podman/v5/pkg/bindings"
+	"github.com/containers/podman/v5/pkg/machine/define"
+	machineenv "github.com/containers/podman/v5/pkg/machine/env"
+	"github.com/containers/podman/v5/pkg/machine/vmconfigs"
 	images "github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"github.com/krkn-chaos/krknctl/pkg/config"
@@ -16,7 +18,6 @@ import (
 	"io/fs"
 	"k8s.io/client-go/tools/clientcmd"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -232,41 +233,42 @@ func podmanDarwinSocket(config config.Config, home string) *string {
 	return &socket
 }
 
-// podmanCLITimeout bounds the podman commands that look up the machine
-// socket. The lookup runs before every command on macOS without
-// podman-mac-helper, so a podman CLI that hangs must not hold krknctl up.
-var podmanCLITimeout = 10 * time.Second
-
-// podmanRunningMachineSocket asks the podman CLI for the API socket of the
-// running Podman machine.
+// podmanRunningMachineSocket returns the API socket of the running Podman
+// machine. It reads the machine configs and asks each machine's provider for
+// its state, as `podman machine list` and `podman machine inspect` do.
 func podmanRunningMachineSocket() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), podmanCLITimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "podman", "machine", "list", "--format", "json").Output() // #nosec G204 -- fixed podman argv
+	// Loading the machine dirs creates Podman's machine folders, so look only
+	// when Podman has made them: a Mac without Podman is left untouched.
+	confDir, err := machineenv.ConfDirPrefix()
 	if err != nil {
 		return "", err
 	}
-	var machines []struct {
-		Name    string
-		Running bool
-	}
-	if err := json.Unmarshal(out, &machines); err != nil {
+	if _, err := os.Stat(confDir); err != nil {
 		return "", err
 	}
-	for _, m := range machines {
-		if !m.Running {
-			continue
-		}
-		name := strings.TrimSuffix(strings.TrimSpace(m.Name), "*")
-		out, err := exec.CommandContext(ctx, "podman", "machine", "inspect", "--format", "{{.ConnectionInfo.PodmanSocket.Path}}", name).Output() // #nosec G204 -- argv only, name from podman machine list
+	for _, provider := range podmanMachineProviders() {
+		dirs, err := machineenv.GetMachineDirs(provider.VMType())
 		if err != nil {
 			return "", err
 		}
-		path := strings.TrimSpace(string(out))
-		if !filepath.IsAbs(path) {
-			return "", fmt.Errorf("podman machine %s reported no API socket", name)
+		machines, err := vmconfigs.LoadMachinesInDir(dirs)
+		if err != nil {
+			return "", err
 		}
-		return path, nil
+		for _, mc := range machines {
+			state, err := provider.State(mc, false)
+			if err != nil {
+				return "", err
+			}
+			if state != define.Running {
+				continue
+			}
+			socket, err := mc.APISocket()
+			if err != nil {
+				return "", err
+			}
+			return socket.GetPath(), nil
+		}
 	}
 	return "", errors.New("no running podman machine")
 }

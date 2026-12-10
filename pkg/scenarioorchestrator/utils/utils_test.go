@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,8 +10,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/containers/podman/v5/pkg/machine/define"
+	machineenv "github.com/containers/podman/v5/pkg/machine/env"
+	"github.com/containers/podman/v5/pkg/machine/vmconfigs"
 	krknctlconfig "github.com/krkn-chaos/krknctl/pkg/config"
 	"github.com/krkn-chaos/krknctl/pkg/scenarioorchestrator/models"
 	"github.com/stretchr/testify/assert"
@@ -210,49 +213,61 @@ func TestPodmanDarwinSocket(t *testing.T) {
 	assert.Equal(t, fmt.Sprintf(conf.PodmanDarwinSocketTemplate, home), *podmanDarwinSocket(conf, home))
 }
 
-func TestPodmanRunningMachineSocket(t *testing.T) {
-	bin := t.TempDir()
-	t.Setenv("PATH", bin)
-	writePodman := func(script string) {
-		assert.Nil(t, os.WriteFile(filepath.Join(bin, "podman"), []byte("#!/bin/sh\n"+script), 0o700)) // #nosec G306 -- test helper must be executable
+// fakeMachineProvider reports the machines named in running as running. It
+// implements only the provider methods the socket lookup calls.
+type fakeMachineProvider struct {
+	vmconfigs.VMProvider
+	running map[string]bool
+}
+
+func (p fakeMachineProvider) VMType() define.VMType { return define.AppleHvVirt }
+
+func (p fakeMachineProvider) State(mc *vmconfigs.MachineConfig, _ bool) (define.Status, error) {
+	if p.running[mc.Name] {
+		return define.Running, nil
 	}
+	return define.Stopped, nil
+}
 
-	// the running machine is inspected, whether or not it is the default one
-	writePodman(`case "$2" in
-list) echo '[{"Name":"podman-machine-default*","Running":false},{"Name":"other","Running":true}]' ;;
-inspect) echo "/tmp/podman/$5-api.sock" ;;
-esac
-`)
-	socket, err := podmanRunningMachineSocket()
-	assert.Nil(t, err)
-	assert.Equal(t, "/tmp/podman/other-api.sock", socket)
+func TestPodmanRunningMachineSocket(t *testing.T) {
+	home, configHome := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
+	provider := fakeMachineProvider{running: map[string]bool{}}
+	restore := podmanMachineProviders
+	defer func() { podmanMachineProviders = restore }()
+	podmanMachineProviders = func() []vmconfigs.VMProvider { return []vmconfigs.VMProvider{provider} }
 
-	writePodman(`echo '[{"Name":"podman-machine-default*","Running":false}]'
-`)
+	// without Podman's machine folder nothing is looked up or created
+	_, err := podmanRunningMachineSocket()
+	assert.NotNil(t, err)
+	_, err = os.Stat(filepath.Join(configHome, "containers"))
+	assert.True(t, errors.Is(err, fs.ErrNotExist))
+
+	machineDir := filepath.Join(configHome, "containers", "podman", "machine", "applehv")
+	assert.Nil(t, os.MkdirAll(machineDir, 0o750))
+	for _, name := range []string{"podman-machine-default", "other"} {
+		assert.Nil(t, os.WriteFile(filepath.Join(machineDir, name+".json"), []byte(`{"Name":"`+name+`","Version":1}`), 0o600))
+	}
 	_, err = podmanRunningMachineSocket()
 	assert.EqualError(t, err, "no running podman machine")
 
-	writePodman(`case "$2" in
-list) echo '[{"Name":"podman-machine-default*","Running":true}]' ;;
-inspect) echo "<no value>" ;;
-esac
-`)
-	_, err = podmanRunningMachineSocket()
-	assert.EqualError(t, err, "podman machine podman-machine-default reported no API socket")
-
-	writePodman("exit 125\n")
-	_, err = podmanRunningMachineSocket()
-	assert.NotNil(t, err)
-
-	// a podman CLI that hangs is cut off after the timeout
-	restoreTimeout := podmanCLITimeout
-	podmanCLITimeout = 200 * time.Millisecond
-	defer func() { podmanCLITimeout = restoreTimeout }()
-	writePodman("exec /bin/sleep 30\n")
-	start := time.Now()
-	_, err = podmanRunningMachineSocket()
-	assert.NotNil(t, err)
-	assert.Less(t, time.Since(start), 5*time.Second)
+	// the running machine's API socket is used, whether or not it is the default one
+	provider.running["other"] = true
+	dirs, err := machineenv.GetMachineDirs(define.AppleHvVirt)
+	assert.Nil(t, err)
+	want := filepath.Join(dirs.RuntimeDir.GetPath(), "other-api.sock")
+	if runtime.GOOS == "darwin" && len(want) > define.MaxSocketPathLength {
+		// too long for a socket: Podman links it from ~/.podman, as
+		// `podman machine inspect` reports it
+		want = filepath.Join(home, ".podman", "other-api.sock")
+	}
+	socket, err := podmanRunningMachineSocket()
+	assert.Nil(t, err)
+	assert.Equal(t, want, socket)
 }
 
 func TestDetectContainerRuntime(t *testing.T) {
