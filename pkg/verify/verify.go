@@ -15,11 +15,15 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+	in_toto "github.com/in-toto/attestation/go/v1"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	cosignsig "github.com/sigstore/cosign/v3/pkg/signature"
+	cosigntypes "github.com/sigstore/cosign/v3/pkg/types"
+	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	sgverify "github.com/sigstore/sigstore-go/pkg/verify"
 	"github.com/sigstore/sigstore/pkg/signature"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // embeddedPublicKey is the ecosystem cosign public key. It is committed
@@ -284,19 +288,18 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 	// loop's CheckOpts.
 	coCopy := *co
 	coCopy.NewBundleFormat = true
-	var sawMessageSignature bool
+	var sawImageSignature bool
 	for _, sv := range v.verifiers {
 		coCopy.SigVerifier = sv
 		for _, b := range bundles {
-			// Image attestations (for example CycloneDX SBOMs) are DSSE
-			// envelopes. They may be signed by the same trusted key as the
-			// image, but they are not image signatures. Cosign's new bundle
-			// format stores `cosign sign` artifacts as message signatures, so
-			// only those may establish that an image is signed.
-			if b.GetMessageSignature() == nil {
+			// Cosign 3.x image signatures can be stored either as a message
+			// signature or as a DSSE in-toto statement with the dedicated
+			// cosign/sign predicate. Other DSSE statements, such as SBOM
+			// attestations, do not establish that the image itself is signed.
+			if !isImageSignatureBundle(b) {
 				continue
 			}
-			sawMessageSignature = true
+			sawImageSignature = true
 			if _, verr := cosign.VerifyNewBundle(ctx, &coCopy, artifactPolicy, b); verr == nil {
 				return VerifiedImage{
 					Reference:    ref,
@@ -306,7 +309,7 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 			}
 		}
 	}
-	if !sawMessageSignature {
+	if !sawImageSignature {
 		// An SBOM or other DSSE attestation is not an image signature. Let the
 		// caller check a legacy signature instead of treating the attestation as
 		// a failed new-format image signature.
@@ -317,6 +320,28 @@ func (v *Verifier) verifyNewBundleFormat(ctx context.Context, ref string, digest
 	// key. This is definitive — fail closed rather than falling through to the
 	// legacy path and potentially accepting a different signature format.
 	return VerifiedImage{}, false, fmt.Errorf("%w: %q: no trusted key verified the attached signature bundle", ErrInvalidSignature, ref)
+}
+
+// isImageSignatureBundle distinguishes image signatures from DSSE
+// attestations. Cosign's current `cosign sign` bundle uses an in-toto
+// statement whose predicate type is cosign/sign/v1; attestations such as
+// CycloneDX SBOMs use their own predicate types and must not establish image
+// trust on their own.
+func isImageSignatureBundle(b *sgbundle.Bundle) bool {
+	if b.GetMessageSignature() != nil {
+		return true
+	}
+	envelope := b.GetDsseEnvelope()
+	if envelope == nil || envelope.GetPayloadType() != sgbundle.IntotoMediaType {
+		return false
+	}
+
+	var statement in_toto.Statement
+	if err := protojson.Unmarshal(envelope.GetPayload(), &statement); err != nil {
+		return false
+	}
+	return statement.GetType() == in_toto.StatementTypeUri &&
+		statement.GetPredicateType() == cosigntypes.CosignSignPredicateType
 }
 
 // ociRemoteOptions builds the cosign ociremote options. It applies the

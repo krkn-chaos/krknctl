@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
@@ -28,6 +29,7 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	cosigntypes "github.com/sigstore/cosign/v3/pkg/types"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	sgsign "github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
@@ -36,6 +38,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // newTestRegistry starts an in-memory OCI registry on the loopback interface.
@@ -91,6 +94,24 @@ func cyclonedxTestStatement(t *testing.T, digest name.Digest) []byte {
 			Digest: map[string]string{"sha256": strings.TrimPrefix(digest.DigestStr(), "sha256:")},
 		}},
 		PredicateType: "https://cyclonedx.org/bom",
+	}
+	data, err := protojson.Marshal(statement)
+	require.NoError(t, err)
+	return data
+}
+
+func cosignSignTestStatement(t *testing.T, digest name.Digest) []byte {
+	t.Helper()
+	predicate, err := structpb.NewStruct(map[string]interface{}{})
+	require.NoError(t, err)
+	statement := &in_toto.Statement{
+		Type: in_toto.StatementTypeUri,
+		Subject: []*in_toto.ResourceDescriptor{{
+			Name:   "krkn",
+			Digest: map[string]string{"sha256": strings.TrimPrefix(digest.DigestStr(), "sha256:")},
+		}},
+		PredicateType: cosigntypes.CosignSignPredicateType,
+		Predicate:     predicate,
 	}
 	data, err := protojson.Marshal(statement)
 	require.NoError(t, err)
@@ -179,6 +200,52 @@ func TestVerifyImage_NewBundleMessageSignature(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, digest.Name(), res.Digest)
+}
+
+func TestVerifyImage_NewBundleDSSECosignSignature(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:new-bundle-dsse-signature")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+	publicKey := attachNewBundle(t, digest, &sgsign.DSSEData{
+		Data:        cosignSignTestStatement(t, digest),
+		PayloadType: sgbundle.IntotoMediaType,
+	}, "dsse-envelope")
+
+	res, err := VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{publicKey},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, digest.Name(), res.Digest)
+}
+
+func TestVerifyImage_NewBundleDSSECosignSignatureWrongKey(t *testing.T) {
+	host := newTestRegistryWithReferrers(t)
+	ref, err := name.ParseReference(host + "/krkn/scenario:new-bundle-dsse-signature-wrong-key")
+	require.NoError(t, err)
+	digest := pushRandomImage(t, ref)
+	attachNewBundle(t, digest, &sgsign.DSSEData{
+		Data:        cosignSignTestStatement(t, digest),
+		PayloadType: sgbundle.IntotoMediaType,
+	}, "dsse-envelope")
+	_, wrongPublicKey := ephemeralKey(t)
+
+	_, err = VerifyImage(context.Background(), ref.Name(), Options{
+		AdditionalPublicKeys: [][]byte{wrongPublicKey},
+	})
+	require.ErrorIs(t, err, ErrInvalidSignature)
+}
+
+func TestVerifyImage_OfficialKrknHubMultiarchImage(t *testing.T) {
+	// Pin the official node-cpu-hog image so this integration test verifies the
+	// same immutable artifact even if the upstream tag is later republished.
+	const ref = "containers.krkn-chaos.dev/krkn-chaos/krkn-hub-multiarch@sha256:9df16335084b55576aed1bff2570207e4f780b6c5498c2ca2d3b13500ced0afe"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	result, err := VerifyImage(ctx, ref, Options{})
+	require.NoError(t, err)
+	assert.Equal(t, ref, result.Digest)
 }
 
 func TestVerifyImage_DSSEAttestationAloneIsNotImageSignature(t *testing.T) {
