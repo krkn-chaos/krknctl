@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/krkn-chaos/krknctl/pkg/utils"
 )
@@ -35,11 +36,31 @@ type InputField struct {
 	Requires          *string `json:"requires,omitempty"`
 	MutuallyExcludes  *string `json:"mutually_excludes,omitempty"`
 	Secret            bool    `json:"secret,omitempty"`
+	// ClusterObject describes cluster suggestions for this field.
+	ClusterObject *ClusterObjectMetadata `json:"cluster_object,omitempty"`
 	// Group specifies the logical grouping for this field.
 	// Fields with the same Group value are related and should be presented together.
 	// When Type is "group", this field IS a group definition containing metadata;
 	// otherwise, this field references which group it belongs to.
 	Group *string `json:"group,omitempty"`
+}
+
+// ClusterObjectMetadata describes the cluster resource to suggest and how to
+// query and serialize selected values. Variable properties name other input
+// variables in the same schema.
+type ClusterObjectMetadata struct {
+	// Source identifies the resource or selector, such as namespace_name,
+	// pod_name, object_name, object_label_selector, or pod_container_name.
+	Source string `json:"source"`
+	// KindVariable selects the resource kind for object_name and object_label_selector.
+	KindVariable *string `json:"kind_variable,omitempty"`
+	// NamespaceVariable scopes namespaced lookups; consumers use NAMESPACE when omitted.
+	NamespaceVariable *string `json:"namespace_variable,omitempty"`
+	// ParentVariable limits container suggestions to pods selected in another field.
+	ParentVariable *string `json:"parent_variable,omitempty"`
+	// Format serializes selections as single (default), comma, list (JSON),
+	// bracket_list (for example, [pod-a,pod-b]), or brace_map.
+	Format *string `json:"format,omitempty"`
 }
 
 type alias InputField
@@ -61,20 +82,60 @@ func (f *InputField) MarshalJSON() ([]byte, error) {
 func (f *InputField) UnmarshalJSON(data []byte) error {
 	aux := &struct {
 		*alias
-		Name     *string `json:"name"`
-		Type     *string `json:"type"`
-		Variable *string `json:"variable"`
-		Required *string `json:"required"`
-		Secret   *string `json:"secret"` // #nosec G117 -- metadata flag, not a hardcoded secret
+		Name          *string         `json:"name"`
+		Type          *string         `json:"type"`
+		Variable      *string         `json:"variable"`
+		Required      *string         `json:"required"`
+		Secret        *string         `json:"secret"` // #nosec G117 -- metadata flag, not a hardcoded secret
+		ClusterObject json.RawMessage `json:"cluster_object"`
 	}{alias: (*alias)(f)}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
-	var temp map[string]string
-	if err := json.Unmarshal(data, &temp); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	f.ClusterObject = nil
+	if value := aux.ClusterObject; len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] == '"' {
+			// Published image labels may still use the string and top-level options.
+			var source string
+			if err := json.Unmarshal(value, &source); err != nil {
+				return err
+			}
+			var legacy struct {
+				KindVariable      *string `json:"cluster_object_kind_variable"`
+				NamespaceVariable *string `json:"cluster_object_namespace_variable"`
+				ParentVariable    *string `json:"cluster_object_parent_variable"`
+				Format            *string `json:"cluster_object_format"`
+			}
+			if err := json.Unmarshal(data, &legacy); err != nil {
+				return err
+			}
+			f.ClusterObject = &ClusterObjectMetadata{
+				Source: source, KindVariable: legacy.KindVariable, NamespaceVariable: legacy.NamespaceVariable,
+				ParentVariable: legacy.ParentVariable, Format: legacy.Format,
+			}
+		} else {
+			var metadata ClusterObjectMetadata
+			if err := json.Unmarshal(value, &metadata); err != nil {
+				return err
+			}
+			f.ClusterObject = &metadata
+		}
+	}
+	temp := make(map[string]string)
+	for _, key := range []string{"type", "variable", "name", "required", "secret", "group"} {
+		if value, ok := raw[key]; ok {
+			var decoded string
+			if err := json.Unmarshal(value, &decoded); err != nil {
+				return err
+			}
+			temp[key] = decoded
+		}
 	}
 
 	// REQUIRED VALUES ARE DESERIALIZED MANUALLY
@@ -86,6 +147,18 @@ func (f *InputField) UnmarshalJSON(data []byte) error {
 		}
 	} else {
 		return errors.New("`type` key not found")
+	}
+	if f.ClusterObject != nil {
+		if strings.TrimSpace(f.ClusterObject.Source) == "" {
+			return errors.New("`cluster_object.source` is required")
+		}
+		if f.ClusterObject.Format != nil {
+			switch *f.ClusterObject.Format {
+			case "single", "comma", "list", "bracket_list", "brace_map":
+			default:
+				return fmt.Errorf("unknown cluster_object format: %s", *f.ClusterObject.Format)
+			}
+		}
 	}
 
 	// Group fields are metadata-only and do not require variable or name
