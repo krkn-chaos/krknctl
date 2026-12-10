@@ -8,6 +8,7 @@ import (
 	providerfactory "github.com/krkn-chaos/krknctl/pkg/provider/factory"
 	providerModels "github.com/krkn-chaos/krknctl/pkg/provider/models"
 	"github.com/krkn-chaos/krknctl/pkg/scenarioorchestrator/models"
+	"github.com/krkn-chaos/krknctl/pkg/typing"
 	krknctlutils "github.com/krkn-chaos/krknctl/pkg/utils"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -224,6 +225,53 @@ func TestParseFlags(t *testing.T) {
 	_, _, err = ParseFlags(scenario, args, scenarioFields, false)
 	assert.NotNil(t, err)
 
+}
+
+// TestParseFlagsFileContainerDefault verifies that a file field with an
+// in-container default exports that path without a volume, while an explicit
+// local file is mounted and exported as the mount path.
+func TestParseFlagsFileContainerDefault(t *testing.T) {
+	fieldName := "alerts-path"
+	variable := "ALERTS_PATH"
+	defaultValue := "config/alerts.yaml"
+	mountPath := "/home/krkn/alerts.yaml"
+
+	detail := &providerModels.ScenarioDetail{
+		Fields: []typing.InputField{
+			{
+				Name:      &fieldName,
+				Variable:  &variable,
+				Type:      typing.File,
+				Default:   &defaultValue,
+				MountPath: &mountPath,
+			},
+		},
+	}
+	collectedFlags := map[string]*string{fieldName: nil}
+
+	// No flag: the in-container default is exported and nothing is mounted.
+	environment, volumes, err := ParseFlags(detail, nil, collectedFlags, false)
+	assert.Nil(t, err)
+	assert.Equal(t, defaultValue, (*environment)[variable].value)
+	assert.Empty(t, *volumes)
+
+	// skipDefault (global fields): no environment entry when the flag is omitted.
+	environment, volumes, err = ParseFlags(detail, nil, collectedFlags, true)
+	assert.Nil(t, err)
+	_, found := (*environment)[variable]
+	assert.False(t, found)
+	assert.Empty(t, *volumes)
+
+	// Explicit local file: mounted and exported as the mount path.
+	fileName := fmt.Sprintf("/tmp/okAlertsFlags.%d.yaml", time.Now().Unix())
+	assert.Nil(t, os.WriteFile(fileName, []byte("alerts: []"), 0644))
+	defer os.Remove(fileName)
+
+	args := []string{"--" + fieldName, fileName}
+	environment, volumes, err = ParseFlags(detail, args, collectedFlags, false)
+	assert.Nil(t, err)
+	assert.Equal(t, mountPath, (*environment)[variable].value)
+	assert.Equal(t, mountPath, (*volumes)[fileName])
 }
 
 func TestParsePrivateFlags(t *testing.T) {

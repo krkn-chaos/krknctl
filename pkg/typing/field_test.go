@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -605,6 +606,104 @@ func TestFieldFile(t *testing.T) {
 	json.Unmarshal([]byte(fileFieldNoMountPath), &field)
 	_, err = field.Validate(&fileFieldNoMountPath)
 	assert.NotNil(t, err)
+}
+
+// TestFieldFileContainerDefault covers file fields whose schema default is an
+// in-container path (e.g. the Prometheus alert profile). The default must pass
+// through untouched, while an explicitly supplied local file is still validated
+// and returned for mounting.
+func TestFieldFileContainerDefault(t *testing.T) {
+	fileField := `
+{
+	"name":"alerts-path",
+	"variable":"ALERTS_PATH",
+	"type":"file",
+	"default":"config/alerts.yaml",
+	"mount_path":"/home/krkn/alerts.yaml",
+	"required":"false"
+}
+`
+	var field InputField
+	err := json.Unmarshal([]byte(fileField), &field)
+	assert.Nil(t, err)
+
+	// No value: the container default passes through and nothing is mounted.
+	value, err := field.Validate(nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// Explicitly re-specifying the default behaves the same way.
+	defaultValue := "config/alerts.yaml"
+	value, err = field.Validate(&defaultValue)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// An explicit local file is validated and returned for mounting.
+	fileName := fmt.Sprintf("/tmp/okAlerts.%d.yaml", time.Now().Unix())
+	assert.Nil(t, os.WriteFile(fileName, []byte("alerts: []"), 0644))
+	defer os.Remove(fileName)
+	value, err = field.Validate(&fileName)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, fileName, *value)
+
+	// An explicit missing path is still rejected.
+	missing := "/tmp/does-not-exist-alerts.yaml"
+	_, err = field.Validate(&missing)
+	assert.NotNil(t, err)
+}
+
+// TestFieldFileContainerDefaultHostFileCollision ensures the in-container
+// default is passed through even when a host file exists at the same relative
+// path. Without the schema-default check running before the local-file check,
+// IsFile would treat the default as an explicitly supplied local file and the
+// outcome would depend on the CLI working directory.
+func TestFieldFileContainerDefaultHostFileCollision(t *testing.T) {
+	fileField := `
+{
+	"name":"alerts-path",
+	"variable":"ALERTS_PATH",
+	"type":"file",
+	"default":"config/alerts.yaml",
+	"mount_path":"/home/krkn/alerts.yaml",
+	"required":"false"
+}
+`
+	var field InputField
+	err := json.Unmarshal([]byte(fileField), &field)
+	assert.Nil(t, err)
+
+	// Create a working directory that contains a host file at the default's
+	// relative path, and run the validation from there.
+	tmpDir := t.TempDir()
+	assert.Nil(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.Nil(t, os.WriteFile(filepath.Join(tmpDir, "config", "alerts.yaml"), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+
+	// No value supplied: the container default passes through untouched and
+	// nothing is mounted, even though a host file exists at that path.
+	value, err := field.Validate(nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// Explicitly re-specifying the default behaves the same way.
+	defaultValue := "config/alerts.yaml"
+	value, err = field.Validate(&defaultValue)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// An explicit local file is still resolved to its absolute path for
+	// mounting, even with the colliding host file present.
+	localFile := "config/alerts.yaml.local"
+	assert.Nil(t, os.WriteFile(filepath.Join(tmpDir, localFile), []byte("alerts: []"), 0644))
+	value, err = field.Validate(&localFile)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, filepath.Join(tmpDir, localFile), *value)
 }
 
 func TestGroupField(t *testing.T) {

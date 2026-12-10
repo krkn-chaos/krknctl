@@ -402,6 +402,17 @@ func TestGetAssistImageURIWithRegistry(t *testing.T) {
 	assert.Contains(t, uri, "my-registry.example.com")
 	assert.Contains(t, uri, config.AssistRegistry)
 
+	// Test with a namespaced repository (e.g. "team/assist"): the "/"
+	// separator must be preserved. Escaping the whole repository with
+	// url.PathEscape would produce "team%2Fassist", which is not a valid
+	// OCI image reference and makes pulls fail.
+	uri, gpuType, err = config.GetAssistImageURIWithRegistry("my-registry.example.com", "team/assist")
+	assert.NoError(t, err)
+	assert.NotEmpty(t, uri)
+	assert.NotEmpty(t, gpuType)
+	assert.Contains(t, uri, "my-registry.example.com/team/assist")
+	assert.NotContains(t, uri, "%2F")
+
 	// Test with empty registry (should fall back to public registry)
 	uri, gpuType, err = config.GetAssistImageURIWithRegistry("", "")
 	assert.NoError(t, err)

@@ -218,11 +218,22 @@ func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCo
 
 			if field.Type != typing.File {
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
-			} else if field.Type == typing.File {
+			} else if field.Default != nil && *value == *field.Default {
+				// File fields with an in-container default path (e.g. alerts-path)
+				// export the path unchanged and mount nothing. Checked before
+				// the local-file test so a host file that happens to exist at
+				// the same relative path is never bind-mounted for a value the
+				// user did not explicitly supply.
+				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
+			} else if typing.IsFile(*value) {
+				// An explicit local file is bind-mounted and the variable points
+				// at the in-container mount path.
 				if field.MountPath != nil {
 					volumes[*value] = *field.MountPath
 					environment[*field.Variable] = ParsedField{value: *field.MountPath, secret: field.Secret}
 				}
+			} else {
+				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
 			}
 		}
 
@@ -570,9 +581,6 @@ func GetLatest(config config.Config) (*string, error) {
 }
 
 func IsDeprecated(config config.Config) (*bool, error) {
-	if config.Version == "" || config.Version == "." || config.Version == ".." || strings.Contains(config.Version, "/") {
-		return nil, fmt.Errorf("invalid release version %q", config.Version)
-	}
 	githubAPIURL, err := url.JoinPath(config.GithubReleaseAPI, url.PathEscape(config.Version))
 	if err != nil {
 		return nil, err
