@@ -218,12 +218,11 @@ func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCo
 
 			if field.Type != typing.File {
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
-			} else if field.Default != nil && *value == *field.Default {
+			} else if field.Default != nil && (foundArg == nil || *foundArg == "") {
 				// File fields with an in-container default path (e.g. alerts-path)
-				// export the path unchanged and mount nothing. Checked before
-				// the local-file test so a host file that happens to exist at
-				// the same relative path is never bind-mounted for a value the
-				// user did not explicitly supply.
+				// export the path unchanged and mount nothing. Use the presence
+				// of a flag rather than comparing paths: an explicitly supplied
+				// host file may have the same path as the schema default.
 				environment[*field.Variable] = ParsedField{value: *value, secret: field.Secret}
 			} else if typing.IsFile(*value) {
 				// An explicit local file is bind-mounted and the variable points
@@ -430,7 +429,13 @@ func validateGraphScenarioInput(provider provider.ScenarioDataProvider,
 				}{name: &n.Name, err: fmt.Errorf("environment variable %s not found", k)}
 				return
 			}
-			_, err := field.Validate(&v)
+			var value *string = &v
+			if field.Type == typing.File && field.Default != nil && v == *field.Default {
+				// Graph env values are already container values; host files are
+				// supplied separately through graph volume entries.
+				value = nil
+			}
+			_, err := field.Validate(value)
 			if err != nil {
 				scenarioNameChannel <- &struct {
 					name *string

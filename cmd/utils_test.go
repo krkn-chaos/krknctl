@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	krknctlconfig "github.com/krkn-chaos/krknctl/pkg/config"
+	"github.com/krkn-chaos/krknctl/pkg/forms"
 	"github.com/krkn-chaos/krknctl/pkg/provider"
 	providerfactory "github.com/krkn-chaos/krknctl/pkg/provider/factory"
 	providerModels "github.com/krkn-chaos/krknctl/pkg/provider/models"
@@ -149,6 +150,56 @@ func TestValidateGraphScenarioInputRejectsNonScenario(t *testing.T) {
 	assert.EqualError(t, result.err, `selected scenario "helper" is not a valid scenario (is_a_scenario=false)`)
 }
 
+func TestValidateGraphScenarioInputFileDefaultWithHostCollision(t *testing.T) {
+	defaultPath := "config/alerts.yaml"
+	variable := "ALERTS_PATH"
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultPath), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+	provider := graphValidationProvider{
+		details: map[string]*providerModels.ScenarioDetail{
+			"scenario": {
+				ScenarioTag: providerModels.ScenarioTag{Name: "scenario"},
+				IsAScenario: true,
+				Fields:      []typing.InputField{{Type: typing.File, Variable: &variable, Default: &defaultPath}},
+			},
+		},
+		globals: map[string]*providerModels.ScenarioDetail{"scenario": {}},
+	}
+	nodes := map[string]models.ScenarioNode{"scenario": {Scenario: models.Scenario{Name: "scenario", Env: map[string]string{variable: defaultPath}}}}
+	results := make(chan *struct {
+		name *string
+		err  error
+	}, 2)
+	go validateGraphScenarioInput(provider, nodes, results, nil)
+	result := <-results
+	assert.NotNil(t, result)
+	assert.NoError(t, result.err)
+}
+
+func TestFormFieldsToEnvFileDefaultCollision(t *testing.T) {
+	variable := "ALERTS_PATH"
+	defaultPath := "config/alerts.yaml"
+	mountPath := "/home/krkn/alerts.yaml"
+	field := typing.InputField{Type: typing.File, Variable: &variable, Default: &defaultPath, MountPath: &mountPath}
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultPath), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+
+	result := &forms.FormResult{Values: map[string]*string{variable: &defaultPath}, UsedDefaults: map[string]bool{variable: true}}
+	env, volumes := formFieldsToEnv([]typing.InputField{field}, result)
+	assert.Equal(t, defaultPath, env[variable].value)
+	assert.Empty(t, volumes)
+
+	hostPath := filepath.Join(tmpDir, defaultPath)
+	result = &forms.FormResult{Values: map[string]*string{variable: &hostPath}}
+	env, volumes = formFieldsToEnv([]typing.InputField{field}, result)
+	assert.Equal(t, mountPath, env[variable].value)
+	assert.Equal(t, mountPath, volumes[hostPath])
+}
+
 func TestCheckFileExists(t *testing.T) {
 	_, err := os.Create("test.txt")
 	assert.Nil(t, err)
@@ -272,6 +323,20 @@ func TestParseFlagsFileContainerDefault(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Equal(t, mountPath, (*environment)[variable].value)
 	assert.Equal(t, mountPath, (*volumes)[fileName])
+
+	// A flag naming a host file at the default's relative path must mount it.
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultValue), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+	environment, volumes, err = ParseFlags(detail, nil, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, defaultValue, (*environment)[variable].value)
+	assert.Empty(t, *volumes)
+	environment, volumes, err = ParseFlags(detail, []string{"--" + fieldName, defaultValue}, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, mountPath, (*environment)[variable].value)
+	assert.Equal(t, mountPath, (*volumes)[filepath.Join(tmpDir, defaultValue)])
 }
 
 func TestParsePrivateFlags(t *testing.T) {

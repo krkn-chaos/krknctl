@@ -8,6 +8,8 @@ jobs:
   test:
     name: krknctl test
     runs-on: ubuntu-24.04
+    env:
+      CI_QUAY_TOKEN_TEST: ${{ github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.head.repo.fork && github.event.pull_request.user.login != 'dependabot[bot]' }}
     steps:
       - name: create multi-node kind cluster
         uses: redhat-chaos/actions/kind@main
@@ -32,20 +34,23 @@ jobs:
           go install github.com/gotesttools/gotestfmt/v2/cmd/gotestfmt@latest
           go install github.com/ctrf-io/go-ctrf-json-reporter/cmd/go-ctrf-json-reporter@latest
       - name: get quay token for private registry jwt unit tests
-        if: ${{ !github.event.pull_request.head.repo.fork }}
+        if: ${{ env.CI_QUAY_TOKEN_TEST == 'true' }}
         env:
           QUAY_T_USERNAME: ${{secrets.QUAY_T_USERNAME}}
           QUAY_T_PASSWORD: ${{secrets.QUAY_T_PASSWORD}}
         run: |
           response_file=$(mktemp)
           trap 'rm -f "$response_file"' EXIT
-          http_status=$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' -X GET \
+          if ! http_status=$(curl --silent --show-error --output "$response_file" --write-out '%{http_code}' -X GET \
             --user "$QUAY_T_USERNAME:$QUAY_T_PASSWORD" \
-            "https://quay.io/v2/auth?service=quay.io&scope=repository:rh_ee_tsebasti/krkn-private:pull,push&scope=repository:rh_ee_tsebasti/krkn-hub-private:pull,push" \
-            -k)
+            "https://quay.io/v2/auth?service=quay.io&scope=repository:rh_ee_tsebasti/krkn-private:pull,push&scope=repository:rh_ee_tsebasti/krkn-hub-private:pull,push"); then
+            echo "::error::Quay token request failed"
+            exit 1
+          fi
           TOKEN=$(jq -r '.token // empty' "$response_file" 2>/dev/null || true)
           if [ "$http_status" != "200" ] || [ -z "$TOKEN" ]; then
-            echo "::warning::Failed to obtain quay token (http_status=$http_status, QUAY_T_USERNAME/QUAY_T_PASSWORD expired or rejected) — private-registry token tests will be skipped"
+            echo "::error::Failed to obtain quay token (http_status=$http_status, QUAY_T_USERNAME/QUAY_T_PASSWORD expired or rejected)"
+            exit 1
           fi
           echo "QUAY_TOKEN=$TOKEN" >> $GITHUB_ENV
       - name: run registry for private registry basic auth unit tests

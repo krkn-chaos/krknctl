@@ -334,38 +334,9 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 				// Show form summary
 				formResult.PrintSummary(allFields)
 
-				// Convert form results to environment variables
-				formEnv := formResult.GetEnvironmentVariables()
-
 				// Convert to the format expected by the rest of the code
-				scenarioEnvMap := make(map[string]ParsedField)
-				globalEnvMap := make(map[string]ParsedField)
-				scenarioVolMap := make(map[string]string)
-				globalVolMap := make(map[string]string)
-
-				// Process scenario fields
-				for _, field := range scenarioDetail.Fields {
-					if field.Variable != nil {
-						if value, exists := formEnv[*field.Variable]; exists {
-							scenarioEnvMap[*field.Variable] = ParsedField{
-								value:  value,
-								secret: field.Secret,
-							}
-						}
-					}
-				}
-
-				// Process global fields
-				for _, field := range globalDetail.Fields {
-					if field.Variable != nil {
-						if value, exists := formEnv[*field.Variable]; exists {
-							globalEnvMap[*field.Variable] = ParsedField{
-								value:  value,
-								secret: field.Secret,
-							}
-						}
-					}
-				}
+				scenarioEnvMap, scenarioVolMap := formFieldsToEnv(scenarioDetail.Fields, formResult)
+				globalEnvMap, globalVolMap := formFieldsToEnv(globalDetail.Fields, formResult)
 
 				scenarioEnv = &scenarioEnvMap
 				scenarioVol = &scenarioVolMap
@@ -626,4 +597,28 @@ func parseScenarioName(args []string) (string, error) {
 
 	return "", errors.New("please enter a scenario name")
 
+}
+
+// formFieldsToEnv maps validated form values to container values and mounts.
+// File defaults are container paths; explicitly selected host files need a
+// volume and must expose the container mount path instead of the host path.
+func formFieldsToEnv(fields []typing.InputField, result *forms.FormResult) (map[string]ParsedField, map[string]string) {
+	env := make(map[string]ParsedField)
+	volumes := make(map[string]string)
+	formEnv := result.GetEnvironmentVariables()
+	for _, field := range fields {
+		if field.Variable == nil {
+			continue
+		}
+		value, exists := formEnv[*field.Variable]
+		if !exists {
+			continue
+		}
+		if field.Type == typing.File && !result.UsedDefaults[*field.Variable] && typing.IsFile(value) && field.MountPath != nil {
+			volumes[value] = *field.MountPath
+			value = *field.MountPath
+		}
+		env[*field.Variable] = ParsedField{value: value, secret: field.Secret}
+	}
+	return env, volumes
 }
