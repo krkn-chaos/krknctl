@@ -429,7 +429,13 @@ func validateGraphScenarioInput(provider provider.ScenarioDataProvider,
 				}{name: &n.Name, err: fmt.Errorf("environment variable %s not found", k)}
 				return
 			}
-			_, err := field.Validate(&v)
+			var value *string = &v
+			if field.Type == typing.File && field.Default != nil && v == *field.Default {
+				// Graph env values are already container values; host files are
+				// supplied separately through graph volume entries.
+				value = nil
+			}
+			_, err := field.Validate(value)
 			if err != nil {
 				scenarioNameChannel <- &struct {
 					name *string

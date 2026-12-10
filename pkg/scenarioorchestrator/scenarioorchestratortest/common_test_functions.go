@@ -133,10 +133,10 @@ func CommonTestScenarioOrchestratorRun(t *testing.T, so scenarioorchestrator.Sce
 	pr := providermodels.RegistryV2{}
 	//pulling image from private registry with token
 
-	if os.Getenv("CI_FORK_PR") == "false" {
+	if os.Getenv("CI_QUAY_TOKEN_TEST") == "true" {
 		quayToken := os.Getenv("QUAY_TOKEN")
 		if quayToken == "" || quayToken == "null" {
-			t.Fatal("QUAY_TOKEN is required for the private registry token test on non-fork PRs")
+			t.Fatal("QUAY_TOKEN is required when CI_QUAY_TOKEN_TEST is true")
 		} else {
 			pr = providermodels.RegistryV2{
 				RegistryURL:        "quay.io",
@@ -160,7 +160,7 @@ func CommonTestScenarioOrchestratorRun(t *testing.T, so scenarioorchestrator.Sce
 			}
 		}
 	} else {
-		t.Log("skipping quay private registry on fork PR for lack of credentials")
+		t.Log("skipping quay private registry token test: credentials are unavailable for this run")
 	}
 
 	//pulling image from private registry with username and password
