@@ -5,8 +5,10 @@ package config
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/url"
+	"strings"
 
 	"github.com/krkn-chaos/krknctl/pkg/gpudetect"
 )
@@ -107,8 +109,24 @@ func LoadConfig() (Config, error) {
 	return config, nil
 }
 
+// joinPathSegments escapes each path component separately, preserving the
+// separators in configured paths while rejecting traversal components.
+func joinPathSegments(base string, segments ...string) (string, error) {
+	var err error
+	for _, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." || strings.Contains(segment, "/") {
+			return "", fmt.Errorf("invalid URL path segment %q", segment)
+		}
+		base, err = url.JoinPath(base, url.PathEscape(segment))
+		if err != nil {
+			return "", err
+		}
+	}
+	return base, nil
+}
+
 func (c *Config) GetQuayImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
+	imageURI, err := joinPathSegments(c.QuayHost, c.QuayOrg, c.QuayScenarioRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -116,7 +134,7 @@ func (c *Config) GetQuayImageURI() (string, error) {
 }
 
 func (c *Config) GetCustomDomainImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.CustomDomainHost, c.QuayOrg, c.QuayScenarioRegistry)
+	imageURI, err := joinPathSegments(c.CustomDomainHost, c.QuayOrg, c.QuayScenarioRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -124,8 +142,8 @@ func (c *Config) GetCustomDomainImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayScenarioRegistry)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := joinPathSegments(apiBaseURL, c.QuayOrg, c.QuayScenarioRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -133,7 +151,7 @@ func (c *Config) GetQuayScenarioRepositoryAPIURI() (string, error) {
 }
 
 func (c *Config) GetVisualizeImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.VisualizeImageName)
+	imageURI, err := joinPathSegments(c.QuayHost, c.QuayOrg, c.VisualizeImageName)
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +159,7 @@ func (c *Config) GetVisualizeImageURI() (string, error) {
 }
 
 func (c *Config) GetDashboardImageURI() (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.DashboardImageName)
+	imageURI, err := joinPathSegments(c.QuayHost, c.QuayOrg, c.DashboardImageName)
 	if err != nil {
 		return "", err
 	}
@@ -149,8 +167,8 @@ func (c *Config) GetDashboardImageURI() (string, error) {
 }
 
 func (c *Config) GetQuayBaseImageRepositoryAPIURI() (string, error) {
-	baseHost := "https://" + c.QuayHost
-	repositoryURI, err := url.JoinPath(baseHost, c.QuayRepositoryAPI, c.QuayOrg, c.QuayBaseImageRegistry)
+	apiBaseURL := "https://" + c.QuayHost + "/" + c.QuayRepositoryAPI
+	repositoryURI, err := joinPathSegments(apiBaseURL, c.QuayOrg, c.QuayBaseImageRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -171,7 +189,7 @@ func (c *Config) GetAssistImageURI() (string, gpudetect.GPUType, error) {
 
 // GetAssistImageURIForGPU returns the assist container image URI for a specific GPU type
 func (c *Config) GetAssistImageURIForGPU(gpuType gpudetect.GPUType) (string, error) {
-	imageURI, err := url.JoinPath(c.QuayHost, c.QuayOrg, c.AssistRegistry)
+	imageURI, err := joinPathSegments(c.QuayHost, c.QuayOrg, c.AssistRegistry)
 	if err != nil {
 		return "", err
 	}
@@ -219,8 +237,16 @@ func (c *Config) GetAssistImageURIWithRegistryForGPU(registryURL string, assistR
 		repo = c.AssistRegistry
 	}
 
-	// Build image URI with custom registry
-	imageURI, err := url.JoinPath(registryURL, repo)
+	// Build image URI with custom registry.
+	// assistRepo may be a namespaced repository path (e.g. "team/assist"),
+	// so it is split into components and each component is validated and
+	// escaped separately via joinPathSegments: url.PathEscape on the whole
+	// string would encode the "/" separators as %2F, producing an invalid
+	// OCI image reference (registry/team%2Fassist:tag) and failing pulls,
+	// while joining the escaped components back into a single string before
+	// url.JoinPath hides traversal components (e.g. "team/../assist") from
+	// validation.
+	imageURI, err := joinPathSegments(registryURL, strings.Split(repo, "/")...)
 	if err != nil {
 		return "", err
 	}

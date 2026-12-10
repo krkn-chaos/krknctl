@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	krknctlconfig "github.com/krkn-chaos/krknctl/pkg/config"
+	"github.com/krkn-chaos/krknctl/pkg/forms"
 	"github.com/krkn-chaos/krknctl/pkg/provider"
 	providerfactory "github.com/krkn-chaos/krknctl/pkg/provider/factory"
 	providerModels "github.com/krkn-chaos/krknctl/pkg/provider/models"
 	"github.com/krkn-chaos/krknctl/pkg/scenarioorchestrator/models"
+	"github.com/krkn-chaos/krknctl/pkg/typing"
 	krknctlutils "github.com/krkn-chaos/krknctl/pkg/utils"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -94,6 +96,110 @@ func TestFetchScenarios(t *testing.T) {
 
 }
 
+func TestValidateScenarioDetail(t *testing.T) {
+	t.Run("accepts a scenario", func(t *testing.T) {
+		err := ValidateScenarioDetail("valid", &providerModels.ScenarioDetail{IsAScenario: true})
+		assert.NoError(t, err)
+	})
+
+	t.Run("rejects a non-scenario", func(t *testing.T) {
+		err := ValidateScenarioDetail("global-env", &providerModels.ScenarioDetail{})
+		assert.EqualError(t, err, `selected scenario "global-env" is not a valid scenario (is_a_scenario=false)`)
+	})
+
+	t.Run("rejects a missing detail", func(t *testing.T) {
+		err := ValidateScenarioDetail("missing", nil)
+		assert.EqualError(t, err, "missing scenario not found")
+	})
+
+	t.Run("translates provider classification errors", func(t *testing.T) {
+		err := ValidateScenarioError("helper", fmt.Errorf("metadata rejected: %w", provider.ErrNotScenario))
+		assert.EqualError(t, err, `selected scenario "helper" is not a valid scenario (is_a_scenario=false)`)
+	})
+}
+
+type graphValidationProvider struct {
+	signatureStatusProvider
+	details map[string]*providerModels.ScenarioDetail
+	globals map[string]*providerModels.ScenarioDetail
+}
+
+func (p graphValidationProvider) GetScenarioDetail(name string, _ *providerModels.RegistryV2) (*providerModels.ScenarioDetail, error) {
+	return p.details[name], nil
+}
+
+func (p graphValidationProvider) GetGlobalEnvironment(_ *providerModels.RegistryV2, name string) (*providerModels.ScenarioDetail, error) {
+	return p.globals[name], nil
+}
+
+func TestValidateGraphScenarioInputRejectsNonScenario(t *testing.T) {
+	provider := graphValidationProvider{
+		details: map[string]*providerModels.ScenarioDetail{
+			"helper": {IsAScenario: false},
+		},
+		globals: map[string]*providerModels.ScenarioDetail{},
+	}
+	nodes := map[string]models.ScenarioNode{"helper": {Scenario: models.Scenario{Name: "helper"}}}
+	results := make(chan *struct {
+		name *string
+		err  error
+	}, 2)
+
+	go validateGraphScenarioInput(provider, nodes, results, nil)
+	result := <-results
+	assert.EqualError(t, result.err, `selected scenario "helper" is not a valid scenario (is_a_scenario=false)`)
+}
+
+func TestValidateGraphScenarioInputFileDefaultWithHostCollision(t *testing.T) {
+	defaultPath := "config/alerts.yaml"
+	variable := "ALERTS_PATH"
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultPath), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+	provider := graphValidationProvider{
+		details: map[string]*providerModels.ScenarioDetail{
+			"scenario": {
+				ScenarioTag: providerModels.ScenarioTag{Name: "scenario"},
+				IsAScenario: true,
+				Fields:      []typing.InputField{{Type: typing.File, Variable: &variable, Default: &defaultPath}},
+			},
+		},
+		globals: map[string]*providerModels.ScenarioDetail{"scenario": {}},
+	}
+	nodes := map[string]models.ScenarioNode{"scenario": {Scenario: models.Scenario{Name: "scenario", Env: map[string]string{variable: defaultPath}}}}
+	results := make(chan *struct {
+		name *string
+		err  error
+	}, 2)
+	go validateGraphScenarioInput(provider, nodes, results, nil)
+	result := <-results
+	assert.NotNil(t, result)
+	assert.NoError(t, result.err)
+}
+
+func TestFormFieldsToEnvFileDefaultCollision(t *testing.T) {
+	variable := "ALERTS_PATH"
+	defaultPath := "config/alerts.yaml"
+	mountPath := "/home/krkn/alerts.yaml"
+	field := typing.InputField{Type: typing.File, Variable: &variable, Default: &defaultPath, MountPath: &mountPath}
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultPath), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+
+	result := &forms.FormResult{Values: map[string]*string{variable: &defaultPath}, UsedDefaults: map[string]bool{variable: true}}
+	env, volumes := formFieldsToEnv([]typing.InputField{field}, result)
+	assert.Equal(t, defaultPath, env[variable].value)
+	assert.Empty(t, volumes)
+
+	hostPath := filepath.Join(tmpDir, defaultPath)
+	result = &forms.FormResult{Values: map[string]*string{variable: &hostPath}}
+	env, volumes = formFieldsToEnv([]typing.InputField{field}, result)
+	assert.Equal(t, mountPath, env[variable].value)
+	assert.Equal(t, mountPath, volumes[hostPath])
+}
+
 func TestCheckFileExists(t *testing.T) {
 	_, err := os.Create("test.txt")
 	assert.Nil(t, err)
@@ -170,6 +276,67 @@ func TestParseFlags(t *testing.T) {
 	_, _, err = ParseFlags(scenario, args, scenarioFields, false)
 	assert.NotNil(t, err)
 
+}
+
+// TestParseFlagsFileContainerDefault verifies that a file field with an
+// in-container default exports that path without a volume, while an explicit
+// local file is mounted and exported as the mount path.
+func TestParseFlagsFileContainerDefault(t *testing.T) {
+	fieldName := "alerts-path"
+	variable := "ALERTS_PATH"
+	defaultValue := "config/alerts.yaml"
+	mountPath := "/home/krkn/alerts.yaml"
+
+	detail := &providerModels.ScenarioDetail{
+		Fields: []typing.InputField{
+			{
+				Name:      &fieldName,
+				Variable:  &variable,
+				Type:      typing.File,
+				Default:   &defaultValue,
+				MountPath: &mountPath,
+			},
+		},
+	}
+	collectedFlags := map[string]*string{fieldName: nil}
+
+	// No flag: the in-container default is exported and nothing is mounted.
+	environment, volumes, err := ParseFlags(detail, nil, collectedFlags, false)
+	assert.Nil(t, err)
+	assert.Equal(t, defaultValue, (*environment)[variable].value)
+	assert.Empty(t, *volumes)
+
+	// skipDefault (global fields): no environment entry when the flag is omitted.
+	environment, volumes, err = ParseFlags(detail, nil, collectedFlags, true)
+	assert.Nil(t, err)
+	_, found := (*environment)[variable]
+	assert.False(t, found)
+	assert.Empty(t, *volumes)
+
+	// Explicit local file: mounted and exported as the mount path.
+	fileName := fmt.Sprintf("/tmp/okAlertsFlags.%d.yaml", time.Now().Unix())
+	assert.Nil(t, os.WriteFile(fileName, []byte("alerts: []"), 0644))
+	defer os.Remove(fileName)
+
+	args := []string{"--" + fieldName, fileName}
+	environment, volumes, err = ParseFlags(detail, args, collectedFlags, false)
+	assert.Nil(t, err)
+	assert.Equal(t, mountPath, (*environment)[variable].value)
+	assert.Equal(t, mountPath, (*volumes)[fileName])
+
+	// A flag naming a host file at the default's relative path must mount it.
+	tmpDir := t.TempDir()
+	assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(tmpDir, defaultValue), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+	environment, volumes, err = ParseFlags(detail, nil, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, defaultValue, (*environment)[variable].value)
+	assert.Empty(t, *volumes)
+	environment, volumes, err = ParseFlags(detail, []string{"--" + fieldName, defaultValue}, collectedFlags, false)
+	assert.NoError(t, err)
+	assert.Equal(t, mountPath, (*environment)[variable].value)
+	assert.Equal(t, mountPath, (*volumes)[filepath.Join(tmpDir, defaultValue)])
 }
 
 func TestParsePrivateFlags(t *testing.T) {
@@ -375,6 +542,14 @@ func TestIsDeprecated(t *testing.T) {
 	deprecated, err = IsDeprecated(config)
 	assert.Nil(t, err)
 	assert.True(t, *deprecated)
+}
+
+func TestIsDeprecatedRejectsTraversalVersion(t *testing.T) {
+	config := getConfig(t)
+	config.Version = "../other-release"
+	deprecated, err := IsDeprecated(config)
+	assert.Error(t, err)
+	assert.Nil(t, deprecated)
 }
 
 func TestParseArgValue(t *testing.T) {

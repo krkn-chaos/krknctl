@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNumberField(t *testing.T) {
@@ -606,6 +608,104 @@ func TestFieldFile(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// TestFieldFileContainerDefault covers file fields whose schema default is an
+// in-container path (e.g. the Prometheus alert profile). The default must pass
+// through untouched, while an explicitly supplied local file is still validated
+// and returned for mounting.
+func TestFieldFileContainerDefault(t *testing.T) {
+	fileField := `
+{
+	"name":"alerts-path",
+	"variable":"ALERTS_PATH",
+	"type":"file",
+	"default":"config/alerts.yaml",
+	"mount_path":"/home/krkn/alerts.yaml",
+	"required":"false"
+}
+`
+	var field InputField
+	err := json.Unmarshal([]byte(fileField), &field)
+	assert.Nil(t, err)
+
+	// No value: the container default passes through and nothing is mounted.
+	value, err := field.Validate(nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// Explicitly re-specifying the default behaves the same way when no local file exists.
+	defaultValue := "config/alerts.yaml"
+	value, err = field.Validate(&defaultValue)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, defaultValue, *value)
+
+	// An explicit local file is validated and returned for mounting.
+	fileName := fmt.Sprintf("/tmp/okAlerts.%d.yaml", time.Now().Unix())
+	assert.Nil(t, os.WriteFile(fileName, []byte("alerts: []"), 0644))
+	defer os.Remove(fileName)
+	value, err = field.Validate(&fileName)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, fileName, *value)
+
+	// An explicit missing path is still rejected.
+	missing := "/tmp/does-not-exist-alerts.yaml"
+	_, err = field.Validate(&missing)
+	assert.NotNil(t, err)
+}
+
+// TestFieldFileContainerDefaultHostFileCollision ensures the in-container
+// default is passed through even when a host file exists at the same relative
+// path. Without the schema-default check running before the local-file check,
+// IsFile would treat the default as an explicitly supplied local file and the
+// outcome would depend on the CLI working directory.
+func TestFieldFileContainerDefaultHostFileCollision(t *testing.T) {
+	fileField := `
+{
+	"name":"alerts-path",
+	"variable":"ALERTS_PATH",
+	"type":"file",
+	"default":"config/alerts.yaml",
+	"mount_path":"/home/krkn/alerts.yaml",
+	"required":"false"
+}
+`
+	var field InputField
+	err := json.Unmarshal([]byte(fileField), &field)
+	assert.Nil(t, err)
+
+	// Create a working directory that contains a host file at the default's
+	// relative path, and run the validation from there.
+	tmpDir := t.TempDir()
+	assert.Nil(t, os.MkdirAll(filepath.Join(tmpDir, "config"), 0755))
+	assert.Nil(t, os.WriteFile(filepath.Join(tmpDir, "config", "alerts.yaml"), []byte("alerts: []"), 0644))
+	t.Chdir(tmpDir)
+
+	// No value supplied: the container default passes through untouched and
+	// nothing is mounted, even though a host file exists at that path.
+	value, err := field.Validate(nil)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, "config/alerts.yaml", *value)
+
+	// Explicitly choosing the same path mounts the local file instead.
+	defaultValue := "config/alerts.yaml"
+	value, err = field.Validate(&defaultValue)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, filepath.Join(tmpDir, defaultValue), *value)
+
+	// An explicit local file is still resolved to its absolute path for
+	// mounting, even with the colliding host file present.
+	localFile := "config/alerts.yaml.local"
+	assert.Nil(t, os.WriteFile(filepath.Join(tmpDir, localFile), []byte("alerts: []"), 0644))
+	value, err = field.Validate(&localFile)
+	assert.Nil(t, err)
+	assert.NotNil(t, value)
+	assert.Equal(t, filepath.Join(tmpDir, localFile), *value)
+}
+
 func TestGroupField(t *testing.T) {
 	var field InputField
 	var err error
@@ -811,6 +911,74 @@ func TestGroupTypeValidation(t *testing.T) {
 	assert.Equal(t, "group", result["type"])
 }
 
+func TestClusterObjectMetadataRoundTrip(t *testing.T) {
+	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":{"source":"object_name","kind_variable":"OBJECT_TYPE","namespace_variable":"NAMESPACE","format":"bracket_list"}}`
+	var field InputField
+	if err := json.Unmarshal([]byte(input), &field); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(&field)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output map[string]any
+	if err := json.Unmarshal(encoded, &output); err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, map[string]any{
+		"source":             "object_name",
+		"kind_variable":      "OBJECT_TYPE",
+		"namespace_variable": "NAMESPACE",
+		"format":             "bracket_list",
+	}, output["cluster_object"])
+	for _, key := range []string{"cluster_object_format", "cluster_object_namespace_variable", "cluster_object_kind_variable", "cluster_object_parent_variable"} {
+		assert.NotContains(t, output, key)
+	}
+}
+
+func TestClusterObjectMetadataLegacyInputNormalizes(t *testing.T) {
+	input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":"object_name","cluster_object_kind_variable":"OBJECT_TYPE","cluster_object_namespace_variable":"NAMESPACE","cluster_object_parent_variable":"POD_NAME","cluster_object_format":"bracket_list"}`
+	var field InputField
+	require.NoError(t, json.Unmarshal([]byte(input), &field))
+	require.NotNil(t, field.ClusterObject)
+	assert.Equal(t, "object_name", field.ClusterObject.Source)
+	assert.Equal(t, "OBJECT_TYPE", *field.ClusterObject.KindVariable)
+	assert.Equal(t, "NAMESPACE", *field.ClusterObject.NamespaceVariable)
+	assert.Equal(t, "POD_NAME", *field.ClusterObject.ParentVariable)
+	assert.Equal(t, "bracket_list", *field.ClusterObject.Format)
+
+	encoded, err := json.Marshal(&field)
+	require.NoError(t, err)
+	var output map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &output))
+	assert.Equal(t, map[string]any{
+		"source": "object_name", "kind_variable": "OBJECT_TYPE", "namespace_variable": "NAMESPACE",
+		"parent_variable": "POD_NAME", "format": "bracket_list",
+	}, output["cluster_object"])
+	for _, key := range []string{"cluster_object_kind_variable", "cluster_object_namespace_variable", "cluster_object_parent_variable", "cluster_object_format"} {
+		assert.NotContains(t, output, key)
+	}
+}
+
+func TestClusterObjectMetadataRejectsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		clusterObject string
+	}{
+		{"missing source", `{}`},
+		{"blank source", `{"source":" "}`},
+		{"invalid format", `{"source":"pod_name","format":"yaml"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := `{"name":"target","variable":"TARGET","type":"string","cluster_object":` + tc.clusterObject + `}`
+			var field InputField
+			if err := json.Unmarshal([]byte(input), &field); err == nil {
+				t.Fatal("expected invalid cluster_object metadata to fail")
+			}
+		})
+	}
+}
+
 func TestMarshalJSON(t *testing.T) {
 	name := "test-field"
 	variable := "TEST_VAR"
@@ -822,16 +990,16 @@ func TestMarshalJSON(t *testing.T) {
 
 	// Test with all fields populated
 	field := InputField{
-		Name:         &name,
-		Description:  &description,
-		Variable:     &variable,
-		Type:         Enum,
-		Default:      &defaultValue,
-		Separator:    &separator,
+		Name:          &name,
+		Description:   &description,
+		Variable:      &variable,
+		Type:          Enum,
+		Default:       &defaultValue,
+		Separator:     &separator,
 		AllowedValues: &allowedValues,
-		Required:     true,
-		MountPath:    &mountPath,
-		Secret:       false,
+		Required:      true,
+		MountPath:     &mountPath,
+		Secret:        false,
 	}
 
 	data, err := json.Marshal(&field)

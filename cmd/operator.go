@@ -405,7 +405,7 @@ func runPortForwardDaemon(kubeconfigPath, namespace, svcName string, localPort, 
 
 	podPort := remotePort
 	for _, p := range svc.Spec.Ports {
-		if p.Port == int32(remotePort) {
+		if int(p.Port) == remotePort {
 			podPort = p.TargetPort.IntValue()
 			break
 		}

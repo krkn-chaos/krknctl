@@ -75,19 +75,21 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 
 			scenarioDetail, err := provider.GetScenarioDetail(scenarioName, registrySettings)
 			if err != nil {
+				return ValidateScenarioError(scenarioName, err)
+			}
+			if err := ValidateScenarioDetail(scenarioName, scenarioDetail); err != nil {
 				return err
 			}
 			globalEnvDetail, err := provider.GetGlobalEnvironment(registrySettings, scenarioName)
 			if err != nil {
 				return err
 			}
+			if globalEnvDetail == nil {
+				return fmt.Errorf("global environment not found for scenario %s", scenarioName)
+			}
 
 			globalFlags := pflag.NewFlagSet("global", pflag.ExitOnError)
 			scenarioFlags := pflag.NewFlagSet("scenario", pflag.ExitOnError)
-
-			if scenarioDetail == nil {
-				return fmt.Errorf("%s scenario not found", scenarioName)
-			}
 
 			for _, field := range scenarioDetail.Fields {
 				var defaultValue = ""
@@ -175,12 +177,20 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 			scenarioDetail, err := provider.GetScenarioDetail(scenarioName, registrySettings)
 			if err != nil {
 				spinner.Stop()
+				return ValidateScenarioError(scenarioName, err)
+			}
+			if err := ValidateScenarioDetail(scenarioName, scenarioDetail); err != nil {
+				spinner.Stop()
 				return err
 			}
 			globalDetail, err := provider.GetGlobalEnvironment(registrySettings, scenarioName)
 			if err != nil {
 				spinner.Stop()
 				return err
+			}
+			if globalDetail == nil {
+				spinner.Stop()
+				return fmt.Errorf("global environment not found for scenario %s", scenarioName)
 			}
 			if dryRun {
 				spinner.Stop()
@@ -324,38 +334,9 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 				// Show form summary
 				formResult.PrintSummary(allFields)
 
-				// Convert form results to environment variables
-				formEnv := formResult.GetEnvironmentVariables()
-
 				// Convert to the format expected by the rest of the code
-				scenarioEnvMap := make(map[string]ParsedField)
-				globalEnvMap := make(map[string]ParsedField)
-				scenarioVolMap := make(map[string]string)
-				globalVolMap := make(map[string]string)
-
-				// Process scenario fields
-				for _, field := range scenarioDetail.Fields {
-					if field.Variable != nil {
-						if value, exists := formEnv[*field.Variable]; exists {
-							scenarioEnvMap[*field.Variable] = ParsedField{
-								value:  value,
-								secret: field.Secret,
-							}
-						}
-					}
-				}
-
-				// Process global fields
-				for _, field := range globalDetail.Fields {
-					if field.Variable != nil {
-						if value, exists := formEnv[*field.Variable]; exists {
-							globalEnvMap[*field.Variable] = ParsedField{
-								value:  value,
-								secret: field.Secret,
-							}
-						}
-					}
-				}
+				scenarioEnvMap, scenarioVolMap := formFieldsToEnv(scenarioDetail.Fields, formResult)
+				globalEnvMap, globalVolMap := formFieldsToEnv(globalDetail.Fields, formResult)
 
 				scenarioEnv = &scenarioEnvMap
 				scenarioVol = &scenarioVolMap
@@ -420,7 +401,7 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 			}
 
 			if !runDetached {
-				
+
 				// Here we are using an io.MultiWriter to multiplex the container's stdout and stderr to both
 				// the terminal stdout and a bytes.Buffer. This allows us to capture the logs for parsing later.
 				// The container stdout and stderr will be written to both the terminal stdout and the bytes.Buffer.
@@ -436,7 +417,7 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 				}()
 
 				_, err = (*scenarioOrchestrator).RunAttached(quayImageURI+":"+scenarioDetail.Name, containerName, environment, false, volumes, mw, mw, &commChan, conn, registrySettings, nil, nil, runUnsigned)
-				
+
 				// Parse resiliency report from captured logs and generate report
 				fmt.Fprintf(os.Stderr, "DEBUG: Attempting to parse resiliency report from %d bytes of logs\n", len(logBuf.Bytes()))
 				if rep, perr := resiliency.ParseResiliencyReport(logBuf.Bytes()); perr == nil {
@@ -616,4 +597,28 @@ func parseScenarioName(args []string) (string, error) {
 
 	return "", errors.New("please enter a scenario name")
 
+}
+
+// formFieldsToEnv maps validated form values to container values and mounts.
+// File defaults are container paths; explicitly selected host files need a
+// volume and must expose the container mount path instead of the host path.
+func formFieldsToEnv(fields []typing.InputField, result *forms.FormResult) (map[string]ParsedField, map[string]string) {
+	env := make(map[string]ParsedField)
+	volumes := make(map[string]string)
+	formEnv := result.GetEnvironmentVariables()
+	for _, field := range fields {
+		if field.Variable == nil {
+			continue
+		}
+		value, exists := formEnv[*field.Variable]
+		if !exists {
+			continue
+		}
+		if field.Type == typing.File && !result.UsedDefaults[*field.Variable] && typing.IsFile(value) && field.MountPath != nil {
+			volumes[value] = *field.MountPath
+			value = *field.MountPath
+		}
+		env[*field.Variable] = ParsedField{value: value, secret: field.Secret}
+	}
+	return env, volumes
 }
