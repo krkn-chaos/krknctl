@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -218,8 +217,8 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 			}
 			table.Print()
 			fmt.Print("\n\n")
-			spinner.Suffix = "starting chaos scenarios..."
-			spinner.Start()
+			spinner.Stop()
+			fmt.Println("Starting chaos scenarios...")
 
 			commChannel := make(chan *models.GraphCommChannel)
 
@@ -234,9 +233,12 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 				} else {
 					if c.Err != nil {
 						spinner.Stop()
+						if c.Layer == nil {
+							return fmt.Errorf("random graph execution setup failed: %w", c.Err)
+						}
 						var statErr *utils.ExitError
 						if errors.As(c.Err, &statErr) {
-							if c.ScenarioID != nil && c.ScenarioLogFile != nil {
+							if c.ScenarioID != nil && c.ScenarioLogFile != nil && c.Layer != nil {
 								_, err = color.New(color.FgHiRed).Println(fmt.Sprintf("scenario %s at step %d with exit status %d, check log file %s aborting chaos run.",
 									*c.ScenarioID,
 									*c.Layer,
@@ -253,7 +255,6 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 								}
 								os.Exit(statErr.ExitStatus)
 							}
-							spinner.Start()
 						} else {
 							message := c.Err.Error()
 							if c.ScenarioID != nil {
@@ -266,12 +267,8 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 							if exitOnerror {
 								return fmt.Errorf("random graph execution failed: %w", c.Err)
 							}
-							spinner.Start()
 						}
 
-					}
-					if c.Layer != nil {
-						spinner.Suffix = fmt.Sprintf("Running step %d scenario(s): %s", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
 					}
 
 				}

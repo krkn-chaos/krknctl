@@ -234,8 +234,8 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 			}
 			table.Print()
 			fmt.Print("\n\n")
-			spinner.Suffix = "starting chaos scenarios..."
-			spinner.Start()
+			spinner.Stop()
+			fmt.Println("Starting chaos scenarios...")
 
 			commChannel := make(chan *models.GraphCommChannel)
 
@@ -250,9 +250,12 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				} else {
 					if c.Err != nil {
 						spinner.Stop()
+						if c.Layer == nil {
+							return fmt.Errorf("graph execution setup failed: %w", c.Err)
+						}
 						var staterr *utils.ExitError
 						if errors.As(c.Err, &staterr) {
-							if c.ScenarioID != nil && c.ScenarioLogFile != nil {
+							if c.ScenarioID != nil && c.ScenarioLogFile != nil && c.Layer != nil {
 								_, err = color.New(color.FgHiRed).Println(fmt.Sprintf("scenario %s at step %d with exit status %d, check log file %s.",
 									*c.ScenarioID,
 									*c.Layer,
@@ -269,7 +272,6 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 								}
 								os.Exit(staterr.ExitStatus)
 							}
-							spinner.Start()
 						} else {
 							_, err = color.New(color.FgYellow).Println(c.Err)
 							if err != nil {
@@ -278,10 +280,8 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 							if executionErr := graphExecutionError(c.Err, exitOnerror); executionErr != nil {
 								return executionErr
 							}
-							spinner.Start()
 						}
 					}
-					spinner.Suffix = fmt.Sprintf("Running step %d scenario(s): %s", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
 
 				}
 

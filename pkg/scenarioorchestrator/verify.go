@@ -102,7 +102,7 @@ func logVerifiedImage(image, digest string) {
 	ok := color.New(color.FgHiGreen, color.Bold)
 	_, _ = ok.Fprint(os.Stderr, "✅  signature verified: ")
 	_, _ = fmt.Fprintf(os.Stderr, "%q is signed by a trusted ecosystem key.\n", image)
-	_, _ = fmt.Fprintf(os.Stderr, "    running pinned digest %s\n", digest)
+	_, _ = fmt.Fprintf(os.Stderr, "🏃  running pinned digest %s\n", digest)
 }
 
 // logRejectedImage prints a prominent, human-readable explanation to stderr when

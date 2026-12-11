@@ -27,11 +27,29 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type ScenarioOrchestrator struct {
 	Config           config.Config
 	ContainerRuntime orchestratormodels.ContainerRuntime
+}
+
+var attachOutputStates sync.Map
+
+type attachOutputKey struct {
+	orchestrator *ScenarioOrchestrator
+	containerID  string
+}
+
+type attachOutputState struct {
+	done      chan struct{}
+	closeOnce sync.Once
+	close     func() error
+}
+
+func (s *attachOutputState) closeReader() {
+	s.closeOnce.Do(func() { _ = s.close() })
 }
 
 // parseHostPortPublish splits hostPort:containerPort (HostIP defaults to 127.0.0.1) or hostIP:hostPort:containerPort.
@@ -191,21 +209,24 @@ func (c *ScenarioOrchestrator) Attach(containerID *string, signalChannel chan os
 	if err != nil {
 		return false, err
 	}
-	var deferErr error = nil
-	defer func() {
-		deferErr = reader.Close()
-	}()
-	errorChan := make(chan error)
-	finishChan := make(chan error)
+	errorChan := make(chan attachError, 2)
+	finishChan := make(chan error, 1)
 	copyDoneChan := make(chan struct{})
+	state := &attachOutputState{done: copyDoneChan, close: reader.Close}
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	attachOutputStates.Store(key, state)
+	cleanup := func() {
+		state.closeReader()
+		attachOutputStates.Delete(key)
+	}
 
 	// copies demultiplexed reader to Stdout and Stderr
 	go func() {
+		defer close(copyDoneChan)
 		_, err := stdcopy.StdCopy(stdout, stderr, reader)
 		if err != nil {
-			errorChan <- err
+			errorChan <- attachError{err: err, fromCopy: true}
 		}
-		close(copyDoneChan)
 	}()
 
 	// waits for:
@@ -216,7 +237,7 @@ func (c *ScenarioOrchestrator) Attach(containerID *string, signalChannel chan os
 		respCh, errCH := cli.ContainerWait(ctx, *containerID, dockercontainer.WaitConditionNotRunning)
 		select {
 		case err := <-errCH:
-			errorChan <- err
+			errorChan <- attachError{err: err}
 		case <-respCh:
 			// Wait for StdCopy to finish before signaling completion
 			<-copyDoneChan
@@ -228,17 +249,56 @@ func (c *ScenarioOrchestrator) Attach(containerID *string, signalChannel chan os
 	// - the previous function to either return an error or return a finish
 	// - a SIGTERM in that case returns true so the container is killed (for RunAttached)
 	select {
-	case err := <-errorChan:
-		return false, err
+	case result := <-errorChan:
+		if result.fromCopy {
+			<-copyDoneChan
+		} else {
+			state.closeReader()
+			<-copyDoneChan
+		}
+		cleanup()
+		return false, result.err
 	case <-signalChannel:
 		return true, nil
 	case err := <-finishChan:
 		if err != nil {
+			cleanup()
 			return true, err
 		}
-		return false, deferErr
+		cleanup()
+		return false, nil
 	}
 
+}
+
+type attachError struct {
+	err      error
+	fromCopy bool
+}
+
+// WaitForAttachOutput waits until Docker has stopped forwarding a container's
+// output, then releases the attached log stream. Graph runs call this after
+// killing an interrupted container and before flushing its final log fragment.
+func (c *ScenarioOrchestrator) WaitForAttachOutput(containerID *string) {
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	if state, ok := attachOutputStates.Load(key); ok {
+		attachState := state.(*attachOutputState)
+		<-attachState.done
+		attachState.closeReader()
+		attachOutputStates.Delete(key)
+	}
+}
+
+// StopAttachOutput closes a live Docker log stream and waits for its copier to
+// stop. It is used when a user detaches from output without stopping the container.
+func (c *ScenarioOrchestrator) StopAttachOutput(containerID *string) {
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	if state, ok := attachOutputStates.Load(key); ok {
+		attachState := state.(*attachOutputState)
+		attachState.closeReader()
+		<-attachState.done
+		attachOutputStates.Delete(key)
+	}
 }
 
 func (c *ScenarioOrchestrator) Kill(containerID *string, ctx context.Context) error {
