@@ -162,6 +162,14 @@ func Execute(providerFactory *factory.ProviderFactory, scenarioOrchestrator *sce
 	operatorBackupCmd.Flags().String("kubeconfig", "", "path to kubeconfig (defaults to ~/.kube/config)")
 	operatorBackupCmd.Flags().Bool("kind", false, "use the kubeconfig created for a KinD cluster")
 	operatorBackupCmd.Flags().String("cluster-name", "krkn-operator", "KinD cluster name used with --kind")
+	operatorBackupCmd.Flags().String("passphrase", "", "passphrase for the default encrypted archive (or set KRKNCTL_BACKUP_PASSPHRASE)")
+	operatorBackupCmd.Flags().Bool("allow-unencrypted", false, "explicitly allow a plaintext backup")
+	operatorBackupCmd.Flags().String("s3-bucket", "", "upload backup to this S3 bucket (or set KRKN_BACKUP_S3_BUCKET)")
+	operatorBackupCmd.Flags().String("s3-prefix", "", "S3 object key prefix (default: krkn-operator/backups)")
+	operatorBackupCmd.Flags().String("s3-region", "", "AWS region for the S3 bucket (default: us-east-1)")
+	operatorBackupCmd.Flags().String("s3-endpoint", "", "custom S3 endpoint URL (for S3-compatible stores)")
+	operatorBackupCmd.Flags().String("s3-kms-key-id", "", "KMS key ID for server-side encryption")
+	operatorBackupCmd.Flags().String("upload-url", "", "upload the archive to this HTTPS URL (or set KRKN_BACKUP_UPLOAD_URL)")
 	operatorBackupCmd.MarkFlagsMutuallyExclusive("kind", "kubeconfig")
 	operatorCmd.AddCommand(operatorBackupCmd)
 
@@ -169,6 +177,8 @@ func Execute(providerFactory *factory.ProviderFactory, scenarioOrchestrator *sce
 	operatorRestoreCmd.Flags().String("kubeconfig", "", "path to kubeconfig (defaults to ~/.kube/config)")
 	operatorRestoreCmd.Flags().Bool("kind", false, "use the kubeconfig created for a KinD cluster")
 	operatorRestoreCmd.Flags().String("cluster-name", "krkn-operator", "KinD cluster name used with --kind")
+	operatorRestoreCmd.Flags().String("passphrase", "", "passphrase for an encrypted archive (or set KRKNCTL_BACKUP_PASSPHRASE)")
+	operatorRestoreCmd.Flags().Bool("allow-unencrypted", false, "explicitly allow restoring a plaintext archive")
 	operatorRestoreCmd.MarkFlagsMutuallyExclusive("kind", "kubeconfig")
 	operatorCmd.AddCommand(operatorRestoreCmd)
 
