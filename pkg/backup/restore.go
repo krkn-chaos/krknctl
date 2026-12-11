@@ -4,25 +4,32 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 )
 
 var allowedRestoreGVKs = map[schema.GroupVersionKind]struct{}{
 	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknUser"}:                   {},
 	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknUserGroup"}:              {},
+	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknCategory"}:               {},
 	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknOperatorTarget"}:         {},
 	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknOperatorTargetProvider"}: {},
+	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknScenarioRun"}:            {},
+	{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknGraphRun"}:               {},
 	{Group: "", Version: "v1", Kind: "Secret"}:                                              {},
 	{Group: "", Version: "v1", Kind: "ConfigMap"}:                                           {},
 }
@@ -30,30 +37,56 @@ var allowedRestoreGVKs = map[schema.GroupVersionKind]struct{}{
 var expectedArchiveGVKs = map[string]schema.GroupVersionKind{
 	"krknuser.json":                   {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknUser"},
 	"krknusergroup.json":              {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknUserGroup"},
+	"krkncategory.json":               {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknCategory"},
 	"krknoperatortarget.json":         {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknOperatorTarget"},
 	"krknoperatortargetprovider.json": {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknOperatorTargetProvider"},
+	"krknscenariorun.json":            {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknScenarioRun"},
+	"krkngraphrun.json":               {Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Kind: "KrknGraphRun"},
 	"auth-secrets.json":               {Group: "", Version: "v1", Kind: "Secret"},
 	"user-auth-secrets.json":          {Group: "", Version: "v1", Kind: "Secret"},
+	"identity-provider-secrets.json":  {Group: "", Version: "v1", Kind: "Secret"},
+	"oidc-block-secrets.json":         {Group: "", Version: "v1", Kind: "Secret"},
 	"target-secrets.json":             {Group: "", Version: "v1", Kind: "Secret"},
 	"elasticsearch-secrets.json":      {Group: "", Version: "v1", Kind: "Secret"},
 	"registry-secrets.json":           {Group: "", Version: "v1", Kind: "Secret"},
+	"cloud-credential-secrets.json":   {Group: "", Version: "v1", Kind: "Secret"},
 	"provider-configmaps.json":        {Group: "", Version: "v1", Kind: "ConfigMap"},
+	"workflow-configmaps.json":        {Group: "", Version: "v1", Kind: "ConfigMap"},
+	"report-configmaps.json":          {Group: "", Version: "v1", Kind: "ConfigMap"},
 }
 
 const (
 	maxExtractFileSize     = 256 << 20
 	maxCumulativeExtracted = 1 << 30
+
+	workflowConfigMapsFilename = "workflow-configmaps.json"
+	reportConfigMapsFilename   = "report-configmaps.json"
+	workflowFilePurposeLabel   = "files.krkn.krkn-chaos.dev/file-purpose"
+	workflowFilePurpose        = "workflow-template"
+	workflowNameAnnotation     = "files.krkn.krkn-chaos.dev/workflow-name"
+	workflowFileIDLabel        = "files.krkn.krkn-chaos.dev/file-id"
+	fileReservationComponent   = "file-reservation"
+	// HistoryOnlyAnnotation prevents an operator controller from treating a
+	// restored terminal run as a new execution. The operator consumes this
+	// marker; krknctl still restores the CR directly when the operator is down.
+	HistoryOnlyAnnotation = "krkn.krkn-chaos.dev/history-only"
 )
 
 // RestoreConfig controls restoration of an operator configuration archive.
 type RestoreConfig struct {
 	// Namespace is the destination namespace for restored resources.
 	Namespace string
-	// BackupPath is the .tar.gz archive to restore.
+	// BackupPath is the .tar.gz or .tar.gz.enc archive to restore.
 	BackupPath string
 	// ArchivePath is retained as a compatibility alias for BackupPath.
 	// Deprecated: use BackupPath.
 	ArchivePath string
+	// Passphrase decrypts an encrypted archive before extraction.
+	Passphrase string
+	// AllowUnencrypted explicitly permits restoring a plaintext archive. It is
+	// false by default because backup archives contain sensitive Kubernetes
+	// Secret data.
+	AllowUnencrypted bool
 	// LegacyProviderConfigHandler migrates provider settings from the legacy
 	// provider-configmaps.json archive section. The handler receives only a
 	// stable provider identity and logical key/value data; source ConfigMap
@@ -68,14 +101,26 @@ type RestoreConfig struct {
 	// status. It is disabled by default; the CLI and operator restore handlers
 	// enable it explicitly.
 	RefreshTargetReadiness bool
+	// ProgressHandler receives short progress messages during restore so callers
+	// can display incremental feedback. It is optional.
+	ProgressHandler RestoreProgressHandler
 }
 
 // RestoreWarningHandler reports a non-fatal restore warning to the caller.
 type RestoreWarningHandler func(string)
 
+// RestoreProgressHandler reports incremental progress during restore.
+type RestoreProgressHandler func(string)
+
 func warnRestore(warn RestoreWarningHandler, message string) {
 	if warn != nil {
 		warn(message)
+	}
+}
+
+func reportProgress(handler RestoreProgressHandler, message string) {
+	if handler != nil {
+		handler(message)
 	}
 }
 
@@ -86,14 +131,15 @@ type LegacyProviderConfig struct {
 	Values   map[string]string
 }
 
-// LegacyProviderConfigHandler overrides the package's default destination-
-// aware migration of legacy provider settings. It is retained so an operator
-// integration can supply its own provider discovery implementation.
+// LegacyProviderConfigHandler applies legacy provider settings. Standalone
+// krknctl does not provide a provider migration handler because provider
+// discovery and schema publication belong to the operator integration.
 type LegacyProviderConfigHandler func(context.Context, []LegacyProviderConfig) error
 
 // RestoreBackup applies an operator admin-settings archive directly through
-// the Kubernetes API. The operator process itself does not need to be running.
-func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config RestoreConfig) error {
+// the Kubernetes API. The operator process itself does not need to be running
+// for ordinary resources; provider settings require a migration handler.
+func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config RestoreConfig) (retErr error) {
 	if strings.TrimSpace(config.Namespace) == "" {
 		return fmt.Errorf("namespace must not be empty")
 	}
@@ -104,13 +150,50 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 	if strings.TrimSpace(archivePath) == "" {
 		return fmt.Errorf("backup path must not be empty")
 	}
+	if _, err := os.Stat(archivePath); err != nil {
+		return fmt.Errorf("failed to access backup archive: %w", err)
+	}
 	namespace := config.Namespace
 	extractDir, err := os.MkdirTemp("", "krkn-restore-*")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary directory: %w", err)
 	}
-	defer os.RemoveAll(extractDir)
+	defer func() {
+		if cleanupErr := os.RemoveAll(extractDir); cleanupErr != nil {
+			if retErr == nil {
+				retErr = fmt.Errorf("restore completed but failed to clean up temporary data: %w", cleanupErr)
+				return
+			}
+			retErr = fmt.Errorf("%w; failed to clean up temporary restore data: %v", retErr, cleanupErr)
+		}
+	}()
 
+	encrypted := IsEncryptedArchive(archivePath)
+	hasPassphrase := config.Passphrase != ""
+	if hasPassphrase {
+		if err := ValidatePassphrase(config.Passphrase); err != nil {
+			return fmt.Errorf("invalid restore passphrase: %w", err)
+		}
+	}
+	if encrypted {
+		if !hasPassphrase {
+			return fmt.Errorf("encrypted archive requires a passphrase")
+		}
+		decPath := filepath.Join(extractDir, "decrypted.tar.gz")
+		if err := DecryptFile(archivePath, decPath, config.Passphrase); err != nil {
+			return fmt.Errorf("failed to decrypt archive: %w", err)
+		}
+		archivePath = decPath
+	} else {
+		if hasPassphrase {
+			return fmt.Errorf("passphrase supplied for an unencrypted archive")
+		}
+		if !config.AllowUnencrypted {
+			return fmt.Errorf("unencrypted archives are disabled; explicitly allow unencrypted restore to continue")
+		}
+	}
+
+	reportProgress(config.ProgressHandler, "Extracting archive...")
 	if err := extractTarGz(archivePath, extractDir); err != nil {
 		return fmt.Errorf("failed to extract archive: %w", err)
 	}
@@ -128,6 +211,7 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 	var validationFailures []string
 	var legacyProviderConfigs []LegacyProviderConfig
 	seenLegacyProviders := make(map[string]struct{})
+	var workflowObjects []unstructured.Unstructured
 	targetArchivePresent := false
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
@@ -183,6 +267,10 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 		for _, object := range objects {
 			if err := validateRestoreObjectForFile(entry.Name(), object); err != nil {
 				validationFailures = append(validationFailures, formatRestoreFailure(entry.Name(), object, err))
+				continue
+			}
+			if entry.Name() == workflowConfigMapsFilename {
+				workflowObjects = append(workflowObjects, object)
 			}
 		}
 		jsonFiles = append(jsonFiles, filePath)
@@ -191,6 +279,22 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 	if len(validationFailures) > 0 {
 		return fmt.Errorf("archive validation failed: %s", strings.Join(validationFailures, "; "))
 	}
+	if err := validateWorkflowRestoreConflicts(ctx, dynClient, namespace, workflowObjects); err != nil {
+		return fmt.Errorf("workflow restore validation failed: %w", err)
+	}
+	workflowState, err := captureWorkflowRestoreState(ctx, dynClient, namespace, workflowObjects)
+	if err != nil {
+		return fmt.Errorf("workflow restore preflight failed: %w", err)
+	}
+	defer func() {
+		if retErr == nil || len(workflowState) == 0 {
+			return
+		}
+		if rollbackErr := rollbackWorkflowRestore(ctx, workflowState, dynClient, namespace); rollbackErr != nil {
+			retErr = fmt.Errorf("%w; workflow rollback failed: %v", retErr, rollbackErr)
+		}
+	}()
+	reportProgress(config.ProgressHandler, "Applying resources...")
 	var restoreFailures []string
 	applied := 0
 	for _, filePath := range jsonFiles {
@@ -200,13 +304,18 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 		}
 		for _, object := range objects {
 			object.SetNamespace(namespace)
-			if err := applyResource(ctx, dynClient, namespace, &object); err != nil {
+			apply := applyResource
+			if filepath.Base(filePath) == workflowConfigMapsFilename {
+				apply = applyWorkflowResource
+			}
+			if err := apply(ctx, dynClient, namespace, &object); err != nil {
 				restoreFailures = append(restoreFailures, formatRestoreFailure(filepath.Base(filePath), object, err))
 				continue
 			}
 			applied++
 		}
 	}
+	reportProgress(config.ProgressHandler, fmt.Sprintf("Applied %d resources", applied))
 	if len(restoreFailures) > 0 {
 		return fmt.Errorf("restore completed with %d resource failures out of %d total: %s", len(restoreFailures), applied+len(restoreFailures), strings.Join(restoreFailures, "; "))
 	}
@@ -218,6 +327,7 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 		warnRestore(config.WarningHandler, "provider settings were not restored: no provider migration handler was provided")
 	}
 	if config.RefreshTargetReadiness && targetArchivePresent {
+		reportProgress(config.ProgressHandler, "Checking target cluster connectivity...")
 		if err := RefreshRestoredTargetReadiness(ctx, dynClient, namespace, config.WarningHandler); err != nil {
 			return fmt.Errorf("restored target readiness refresh failed: %w", err)
 		}
@@ -226,12 +336,6 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 		return fmt.Errorf("no resources were restored")
 	}
 	return nil
-}
-
-// Restore is retained for compatibility with the original krknctl API.
-// Deprecated: use RestoreBackup with RestoreConfig.
-func Restore(ctx context.Context, dynClient dynamic.Interface, archivePath, namespace string) error {
-	return RestoreBackup(ctx, dynClient, RestoreConfig{BackupPath: archivePath, Namespace: namespace})
 }
 
 func validateRestoreObject(obj unstructured.Unstructured) error {
@@ -245,6 +349,12 @@ func validateRestoreObject(obj unstructured.Unstructured) error {
 	if obj.IsList() {
 		return fmt.Errorf("nested list resource is not allowed")
 	}
+	if obj.GetKind() == "KrknScenarioRun" && !containsString([]string{"Succeeded", "PartiallyFailed", "Failed"}, phaseOf(obj)) {
+		return fmt.Errorf("scenario run %q is not completed", obj.GetName())
+	}
+	if obj.GetKind() == "KrknGraphRun" && !containsString([]string{"Completed", "Failed", "PartiallyFailed"}, phaseOf(obj)) {
+		return fmt.Errorf("graph run %q is not completed", obj.GetName())
+	}
 	if obj.GetKind() == "Secret" {
 		if obj.GetName() == "krkn-operator-jwt" {
 			return fmt.Errorf("JWT signing Secret cannot be restored")
@@ -254,14 +364,21 @@ func validateRestoreObject(obj unstructured.Unstructured) error {
 			labels["app.kubernetes.io/component"] != "authentication" &&
 			labels["app.kubernetes.io/component"] != "user-auth" &&
 			labels["app.kubernetes.io/component"] != "elasticsearch-config" &&
-			labels["app.kubernetes.io/component"] != "registry") {
+			labels["app.kubernetes.io/component"] != "registry" &&
+			labels["app.kubernetes.io/component"] != "cloud-credential" &&
+			labels["krkn.krkn-chaos.dev/identity-provider"] != "true" &&
+			labels["krkn.krkn-chaos.dev/oidc-block"] != "true") {
 			return fmt.Errorf("secret %q is not operator-managed", obj.GetName())
+		}
+		if labels["app.kubernetes.io/component"] == "cloud-credential" && labels["app.kubernetes.io/name"] != "krkn-operator" {
+			return fmt.Errorf("secret %q is not an operator cloud credential", obj.GetName())
 		}
 	}
 	if obj.GetKind() == "ConfigMap" {
 		labels := obj.GetLabels()
-		if labels == nil || labels["krkn.krkn-chaos.dev/provider-config"] != "true" {
-			return fmt.Errorf("ConfigMap %q is not an operator provider configuration", obj.GetName())
+		if labels == nil || (labels["krkn.krkn-chaos.dev/provider-config"] != "true" &&
+			labels["files.krkn.krkn-chaos.dev/file-purpose"] != "workflow-template") {
+			return fmt.Errorf("ConfigMap %q is not an operator provider configuration or workflow", obj.GetName())
 		}
 	}
 	return nil
@@ -275,7 +392,21 @@ func validateRestoreObjectForFile(filename string, obj unstructured.Unstructured
 	if obj.GroupVersionKind() != expected {
 		return fmt.Errorf("resource type %s does not match archive file %q", obj.GroupVersionKind().String(), filename)
 	}
+	if filename == reportConfigMapsFilename {
+		return validateReportConfigMap(obj)
+	}
 	return validateRestoreObject(obj)
+}
+
+func validateReportConfigMap(obj unstructured.Unstructured) error {
+	labels := obj.GetLabels()
+	if labels == nil || labels["app"] != "krkn-operator" || labels["component"] != "reports" {
+		return fmt.Errorf("ConfigMap %q is not an operator report", obj.GetName())
+	}
+	if !strings.HasPrefix(obj.GetName(), "krkn-report-") || strings.TrimSpace(labels["krkn-scenario-run"]) == "" {
+		return fmt.Errorf("ConfigMap %q is not an operator report", obj.GetName())
+	}
+	return nil
 }
 
 func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace string, obj *unstructured.Unstructured) error {
@@ -283,16 +414,34 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 	gvr := schema.GroupVersionResource{Group: gvk.Group, Version: gvk.Version, Resource: resourceNameForKind(gvk.Kind)}
 	resource := dynClient.Resource(gvr).Namespace(namespace)
 	var preservedUserStatus map[string]interface{}
+	var preservedRunStatus map[string]interface{}
 	if gvk.Kind == "KrknUser" {
 		if active, found, err := unstructured.NestedBool(obj.Object, "status", "active"); err == nil && found {
 			preservedUserStatus = map[string]interface{}{"active": active}
+		}
+	}
+	if gvk.Kind == "KrknScenarioRun" || gvk.Kind == "KrknGraphRun" {
+		annotations := obj.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[HistoryOnlyAnnotation] = "true"
+		obj.SetAnnotations(annotations)
+		status, found, err := unstructured.NestedMap(obj.Object, "status")
+		if err != nil {
+			return fmt.Errorf("failed to read %s/%s status: %w", gvr.Resource, obj.GetName(), err)
+		}
+		if found {
+			preservedRunStatus = status
 		}
 	}
 	// Status is destination-observed state and must never be copied from an
 	// archive, including a manually constructed archive. KrknUser.active is
 	// restored separately below because it is account policy, not observed
 	// runtime state.
-	delete(obj.Object, "status")
+	if preservedRunStatus == nil {
+		delete(obj.Object, "status")
+	}
 
 	existing, getErr := resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
@@ -322,8 +471,252 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 			return fmt.Errorf("failed to restore %s/%s status: %w", gvr.Resource, obj.GetName(), err)
 		}
 	}
+	if preservedRunStatus != nil {
+		if err := restoreRunStatus(ctx, resource, obj.GetName(), preservedRunStatus); err != nil {
+			return fmt.Errorf("failed to restore %s/%s status: %w", gvr.Resource, obj.GetName(), err)
+		}
+	}
 
 	return nil
+}
+
+// restoreRunStatus writes archived status against the latest object. The
+// operator's controller may reconcile a restored run between the spec update
+// and this status update, so a single UpdateStatus can otherwise fail with a
+// resource-version conflict.
+func restoreRunStatus(ctx context.Context, resource dynamic.ResourceInterface, name string, status map[string]interface{}) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current, err := resource.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if err := unstructured.SetNestedMap(current.Object, status, "status"); err != nil {
+			return err
+		}
+		_, err = resource.UpdateStatus(ctx, current, metav1.UpdateOptions{})
+		return err
+	})
+}
+
+// applyWorkflowResource restores a workflow ConfigMap and its deterministic
+// logical-name reservation. The reservation is normally created by the
+// operator API, but direct archive restores bypass that API.
+func applyWorkflowResource(ctx context.Context, dynClient dynamic.Interface, namespace string, obj *unstructured.Unstructured) error {
+	logicalName, fileID, err := workflowIdentity(*obj)
+	if err != nil {
+		return err
+	}
+
+	reservation := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]interface{}{
+			"name":      workflowReservationName(logicalName),
+			"namespace": namespace,
+			"labels": map[string]interface{}{
+				"app.kubernetes.io/name":      "krkn-operator",
+				"app.kubernetes.io/component": fileReservationComponent,
+			},
+		},
+		"data": map[string]interface{}{
+			"logicalName": logicalName,
+			"fileID":      fileID,
+		},
+	}}
+	resource := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace(namespace)
+
+	// Check the existing workflow identity before changing its ConfigMap. The
+	// Kubernetes name alone is not sufficient: a stale or crafted archive can
+	// reuse a name while referring to a different logical workflow or file ID.
+	workflowResource := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace(namespace)
+	existingWorkflow, workflowErr := workflowResource.Get(ctx, obj.GetName(), metav1.GetOptions{})
+	if workflowErr != nil && !apierrors.IsNotFound(workflowErr) {
+		return fmt.Errorf("failed to check existing workflow %q: %w", obj.GetName(), workflowErr)
+	}
+	if workflowErr == nil {
+		existingLogicalName, existingFileID, identityErr := workflowIdentity(*existingWorkflow)
+		if identityErr != nil || existingLogicalName != logicalName || existingFileID != fileID {
+			return fmt.Errorf("workflow ConfigMap %q already exists with a different workflow identity", obj.GetName())
+		}
+	}
+
+	reservationCreated := false
+	existing, getErr := resource.Get(ctx, reservation.GetName(), metav1.GetOptions{})
+	if getErr == nil {
+		reservedFileID, found, nestedErr := unstructured.NestedString(existing.Object, "data", "fileID")
+		if nestedErr != nil {
+			return fmt.Errorf("reservation for workflow %q has invalid fileID: %w", logicalName, nestedErr)
+		}
+		if !found || strings.TrimSpace(reservedFileID) != fileID {
+			return fmt.Errorf("workflow name %q is reserved by another file", logicalName)
+		}
+	} else if !apierrors.IsNotFound(getErr) {
+		return fmt.Errorf("failed to check reservation for workflow %q: %w", logicalName, getErr)
+	} else {
+		if _, err := resource.Create(ctx, reservation, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return fmt.Errorf("workflow name %q was reserved concurrently", logicalName)
+			}
+			return fmt.Errorf("failed to reserve restored workflow %q: %w", logicalName, err)
+		}
+		reservationCreated = true
+	}
+
+	if err := applyResource(ctx, dynClient, namespace, obj); err != nil {
+		if reservationCreated {
+			_ = resource.Delete(ctx, reservation.GetName(), metav1.DeleteOptions{})
+		}
+		return err
+	}
+	return nil
+}
+
+func validateWorkflowRestoreConflicts(ctx context.Context, dynClient dynamic.Interface, namespace string, workflows []unstructured.Unstructured) error {
+	if len(workflows) == 0 {
+		return nil
+	}
+
+	resource := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace(namespace)
+	existing, err := resource.List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to list destination ConfigMaps: %w", err)
+	}
+
+	seenNames := make(map[string]string, len(workflows))
+	for i := range workflows {
+		workflow := workflows[i]
+		logicalName, fileID, err := workflowIdentity(workflow)
+		if err != nil {
+			return fmt.Errorf("workflow %q: %w", workflow.GetName(), err)
+		}
+		if previous, exists := seenNames[logicalName]; exists {
+			return fmt.Errorf("archive contains duplicate workflow name %q in %q and %q", logicalName, previous, workflow.GetName())
+		}
+		seenNames[logicalName] = workflow.GetName()
+
+		for j := range existing.Items {
+			destination := existing.Items[j]
+			if destination.GetName() == workflow.GetName() {
+				destinationLogicalName, destinationFileID, identityErr := workflowIdentity(destination)
+				if identityErr != nil || destinationLogicalName != logicalName || destinationFileID != fileID {
+					return fmt.Errorf("workflow ConfigMap %q already exists with a different workflow identity", workflow.GetName())
+				}
+				continue
+			}
+			if destination.GetLabels()[workflowFilePurposeLabel] != workflowFilePurpose {
+				continue
+			}
+			if strings.TrimSpace(destination.GetAnnotations()[workflowNameAnnotation]) == logicalName {
+				return fmt.Errorf("workflow name %q already exists on destination as %q", logicalName, destination.GetName())
+			}
+		}
+
+		reservation, getErr := resource.Get(ctx, workflowReservationName(logicalName), metav1.GetOptions{})
+		if getErr != nil && !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("failed to check reservation for workflow %q: %w", logicalName, getErr)
+		}
+		if apierrors.IsNotFound(getErr) {
+			continue
+		}
+		reservedFileID, found, nestedErr := unstructured.NestedString(reservation.Object, "data", "fileID")
+		if nestedErr != nil {
+			return fmt.Errorf("reservation for workflow %q has invalid fileID: %w", logicalName, nestedErr)
+		}
+		if !found || strings.TrimSpace(reservedFileID) == "" {
+			return fmt.Errorf("reservation for workflow %q has no fileID", logicalName)
+		}
+		if reservedFileID != fileID {
+			return fmt.Errorf("workflow name %q is reserved by another file", logicalName)
+		}
+	}
+	return nil
+}
+
+type workflowRestoreState struct {
+	name                string
+	originalWorkflow    *unstructured.Unstructured
+	reservationName     string
+	originalReservation *unstructured.Unstructured
+}
+
+func captureWorkflowRestoreState(ctx context.Context, dynClient dynamic.Interface, namespace string, workflows []unstructured.Unstructured) ([]workflowRestoreState, error) {
+	if len(workflows) == 0 {
+		return nil, nil
+	}
+	resource := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace(namespace)
+	states := make([]workflowRestoreState, 0, len(workflows))
+	for i := range workflows {
+		workflow := workflows[i]
+		logicalName, _, err := workflowIdentity(workflow)
+		if err != nil {
+			return nil, err
+		}
+		state := workflowRestoreState{
+			name:            workflow.GetName(),
+			reservationName: workflowReservationName(logicalName),
+		}
+		current, err := resource.Get(ctx, state.name, metav1.GetOptions{})
+		if err == nil {
+			state.originalWorkflow = current.DeepCopy()
+		} else if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("failed to snapshot workflow ConfigMap %q: %w", state.name, err)
+		}
+		reservation, err := resource.Get(ctx, state.reservationName, metav1.GetOptions{})
+		if err == nil {
+			state.originalReservation = reservation.DeepCopy()
+		} else if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("failed to snapshot workflow reservation %q: %w", state.reservationName, err)
+		}
+		states = append(states, state)
+	}
+	return states, nil
+}
+
+func rollbackWorkflowRestore(ctx context.Context, states []workflowRestoreState, dynClient dynamic.Interface, namespace string) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	resource := dynClient.Resource(schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}).Namespace(namespace)
+	var failures []string
+	for _, state := range states {
+		if state.originalWorkflow != nil {
+			if _, err := resource.Update(rollbackCtx, state.originalWorkflow.DeepCopy(), metav1.UpdateOptions{}); err != nil {
+				failures = append(failures, fmt.Sprintf("workflow %q: %v", state.name, err))
+			}
+		} else if err := resource.Delete(rollbackCtx, state.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			failures = append(failures, fmt.Sprintf("workflow %q: %v", state.name, err))
+		}
+		if state.originalReservation != nil {
+			if _, err := resource.Update(rollbackCtx, state.originalReservation.DeepCopy(), metav1.UpdateOptions{}); err != nil {
+				failures = append(failures, fmt.Sprintf("workflow reservation %q: %v", state.reservationName, err))
+			}
+		} else if err := resource.Delete(rollbackCtx, state.reservationName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			failures = append(failures, fmt.Sprintf("workflow reservation %q: %v", state.reservationName, err))
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%s", strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+func workflowIdentity(obj unstructured.Unstructured) (string, string, error) {
+	if obj.GetLabels()[workflowFilePurposeLabel] != workflowFilePurpose {
+		return "", "", fmt.Errorf("resource is not a workflow template")
+	}
+	logicalName := strings.TrimSpace(obj.GetAnnotations()[workflowNameAnnotation])
+	if logicalName == "" {
+		return "", "", fmt.Errorf("workflow is missing %s annotation", workflowNameAnnotation)
+	}
+	fileID := strings.TrimSpace(obj.GetLabels()[workflowFileIDLabel])
+	if fileID == "" {
+		return "", "", fmt.Errorf("workflow %q is missing %s label", logicalName, workflowFileIDLabel)
+	}
+	return logicalName, fileID, nil
+}
+
+func workflowReservationName(logicalName string) string {
+	digest := sha256.Sum256([]byte(logicalName))
+	return "file-reservation-" + hex.EncodeToString(digest[:16])
 }
 
 func formatRestoreFailure(filename string, obj unstructured.Unstructured, err error) string {
@@ -344,10 +737,16 @@ func resourceNameForKind(kind string) string {
 		return "krknusers"
 	case "KrknUserGroup":
 		return "krknusergroups"
+	case "KrknCategory":
+		return "krkncategories"
 	case "KrknOperatorTarget":
 		return "krknoperatortargets"
 	case "KrknOperatorTargetProvider":
 		return "krknoperatortargetproviders"
+	case "KrknScenarioRun":
+		return "krknscenarioruns"
+	case "KrknGraphRun":
+		return "krkngraphruns"
 	case "Secret":
 		return "secrets"
 	case "ConfigMap":
@@ -355,6 +754,11 @@ func resourceNameForKind(kind string) string {
 	default:
 		return strings.ToLower(kind) + "s"
 	}
+}
+
+func phaseOf(obj unstructured.Unstructured) string {
+	phase, _, _ := unstructured.NestedString(obj.Object, "status", "phase")
+	return phase
 }
 
 func readListFile(filePath string) ([]unstructured.Unstructured, error) {
