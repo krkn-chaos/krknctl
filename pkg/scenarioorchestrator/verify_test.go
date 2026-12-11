@@ -98,7 +98,7 @@ func TestLogVerifiedImage(t *testing.T) {
 
 	out := captureStderr(t, func() { logVerifiedImage(image, digest) })
 
-	for _, want := range []string{"signature verified", image, digest} {
+	for _, want := range []string{"signature verified", image, "🏃 running pinned digest", digest} {
 		if !strings.Contains(out, want) {
 			t.Errorf("confirmation log missing %q\ngot: %s", want, out)
 		}
