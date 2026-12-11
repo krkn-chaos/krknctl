@@ -2,11 +2,11 @@ package scenarioorchestrator
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/big"
 	"sync"
-	"time"
 
 	"github.com/fatih/color"
 )
@@ -51,10 +51,14 @@ func assignGraphNodeColors(nodeIDs []string) map[string]color.Attribute {
 		color.FgHiGreen, color.FgHiYellow, color.FgHiBlue, color.FgHiMagenta,
 		color.FgHiCyan, color.FgHiWhite,
 	}
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
-	rng.Shuffle(len(palette), func(i, j int) {
-		palette[i], palette[j] = palette[j], palette[i]
-	})
+	for i := len(palette) - 1; i > 0; i-- {
+		j, err := cryptorand.Int(cryptorand.Reader, big.NewInt(int64(i+1)))
+		if err != nil {
+			break
+		}
+		jIndex := int(j.Int64())
+		palette[i], palette[jIndex] = palette[jIndex], palette[i]
+	}
 	for i, nodeID := range uniqueIDs {
 		colorsByNode[nodeID] = palette[i%len(palette)]
 	}
