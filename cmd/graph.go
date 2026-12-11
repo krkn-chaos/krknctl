@@ -234,8 +234,8 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 			}
 			table.Print()
 			fmt.Print("\n\n")
-			spinner.Suffix = "starting chaos scenarios..."
-			spinner.Start()
+			spinner.Stop()
+			fmt.Println("Starting chaos scenarios...")
 
 			commChannel := make(chan *models.GraphCommChannel)
 
@@ -243,16 +243,21 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				(*scenarioOrchestrator).RunGraph(nodes, executionPlan, environment, volumes, false, commChannel, registrySettings, nil, runUnsigned)
 			}()
 
+			lastReportedLayer := -1
 			for {
 				c := <-commChannel
 				if c == nil {
 					break
 				} else {
+					if c.Layer != nil && *c.Layer != lastReportedLayer {
+						fmt.Printf("Running step %d scenario(s): %s\n", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
+						lastReportedLayer = *c.Layer
+					}
 					if c.Err != nil {
 						spinner.Stop()
 						var staterr *utils.ExitError
 						if errors.As(c.Err, &staterr) {
-							if c.ScenarioID != nil && c.ScenarioLogFile != nil {
+							if c.ScenarioID != nil && c.ScenarioLogFile != nil && c.Layer != nil {
 								_, err = color.New(color.FgHiRed).Println(fmt.Sprintf("scenario %s at step %d with exit status %d, check log file %s.",
 									*c.ScenarioID,
 									*c.Layer,
@@ -269,7 +274,6 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 								}
 								os.Exit(staterr.ExitStatus)
 							}
-							spinner.Start()
 						} else {
 							_, err = color.New(color.FgYellow).Println(c.Err)
 							if err != nil {
@@ -278,10 +282,8 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 							if executionErr := graphExecutionError(c.Err, exitOnerror); executionErr != nil {
 								return executionErr
 							}
-							spinner.Start()
 						}
 					}
-					spinner.Suffix = fmt.Sprintf("Running step %d scenario(s): %s", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
 
 				}
 

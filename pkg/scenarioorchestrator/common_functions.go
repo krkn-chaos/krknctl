@@ -39,6 +39,7 @@ func CommonRunGraph(
 		reportsMu     sync.Mutex
 		failedNodes   = make(map[string]error)
 		failedNodesMu sync.Mutex
+		consoleMu     sync.Mutex
 	)
 
 	for step, s := range resolvedGraph {
@@ -132,13 +133,14 @@ func CommonRunGraph(
 			stepCopy := step
 			scIDCopy := scID
 			filenameCopy := filename
+			consoleWriter := newGraphLogWriter(scIDCopy, os.Stdout, &consoleMu)
 
 			commChannel <- &models.GraphCommChannel{Layer: &stepCopy, ScenarioID: &scIDCopy, ScenarioLogFile: &filenameCopy, Err: nil}
 			wg.Add(1)
 
 			go func(scenario models.Scenario, stepVal int, scIDVal string, filenameVal string) {
 				defer wg.Done()
-				mw := io.MultiWriter(os.Stdout, file)
+				mw := io.MultiWriter(file, consoleWriter)
 				image := scenario.Image
 				runtimeRegistry := registry
 				if scenario.NodeType == models.NodeTypeTrigger {
@@ -151,6 +153,9 @@ func CommonRunGraph(
 					runtimeRegistry = nil
 				}
 				_, runErr := orchestrator.RunAttached(image, containerName, env, cache, volumes, mw, mw, nil, ctx, runtimeRegistry, nil, nil, allowUnsigned)
+				if flushErr := consoleWriter.Flush(); runErr == nil {
+					runErr = flushErr
+				}
 				_ = file.Sync()
 				_ = file.Close()
 
@@ -167,12 +172,12 @@ func CommonRunGraph(
 							}
 							rep.ScenarioWeights[scenario.Name] = weight
 
-							fmt.Fprintf(os.Stderr, "Parsed resiliency report from %s\n", filenameVal)
+							fmt.Fprintf(consoleWriter, "Parsed resiliency report from %s\n", filenameVal)
 							reportsMu.Lock()
 							allReports = append(allReports, *rep)
 							reportsMu.Unlock()
 						} else {
-							fmt.Fprintf(os.Stderr, "Failed to parse resiliency report from %s: %v\n", filenameVal, parseErr)
+							fmt.Fprintf(consoleWriter, "Failed to parse resiliency report from %s: %v\n", filenameVal, parseErr)
 						}
 					}
 				}
