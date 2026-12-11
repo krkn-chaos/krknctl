@@ -41,6 +41,11 @@ func CommonRunGraph(
 		failedNodesMu sync.Mutex
 		consoleMu     sync.Mutex
 	)
+	var graphNodeIDs []string
+	for _, layer := range resolvedGraph {
+		graphNodeIDs = append(graphNodeIDs, layer...)
+	}
+	nodeColors := assignGraphNodeColors(graphNodeIDs)
 
 	for step, s := range resolvedGraph {
 		var wg sync.WaitGroup
@@ -133,7 +138,7 @@ func CommonRunGraph(
 			stepCopy := step
 			scIDCopy := scID
 			filenameCopy := filename
-			consoleWriter := newGraphLogWriter(scIDCopy, os.Stdout, &consoleMu)
+			consoleWriter := newGraphLogWriter(scIDCopy, nodeColors[scIDCopy], os.Stdout, &consoleMu)
 
 			commChannel <- &models.GraphCommChannel{Layer: &stepCopy, ScenarioID: &scIDCopy, ScenarioLogFile: &filenameCopy, Err: nil}
 			wg.Add(1)

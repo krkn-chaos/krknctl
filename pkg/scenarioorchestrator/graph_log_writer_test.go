@@ -16,7 +16,7 @@ func TestGraphLogWriterPrefixesCompleteLinesAndKeepsRawLog(t *testing.T) {
 	var terminal bytes.Buffer
 	var logFile bytes.Buffer
 	var outputMu sync.Mutex
-	w := newGraphLogWriter("node-a", &terminal, &outputMu)
+	w := newGraphLogWriter("node-a", color.FgBlue, &terminal, &outputMu)
 	tee := io.MultiWriter(&logFile, w)
 
 	_, err := tee.Write([]byte("first"))
@@ -26,7 +26,7 @@ func TestGraphLogWriterPrefixesCompleteLinesAndKeepsRawLog(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, w.Flush())
 
-	prefix := color.GreenString("[node-a]") + " > "
+	prefix := color.New(color.FgBlue).Sprint("[node-a]") + " > "
 	require.Equal(t, prefix+"first line\n"+prefix+"second line\n"+prefix+"last line", terminal.String())
 	require.Equal(t, "first line\nsecond line\nlast line", logFile.String())
 }
@@ -36,8 +36,8 @@ func TestGraphLogWritersSerializeConcurrentLines(t *testing.T) {
 	var terminal bytes.Buffer
 	var outputMu sync.Mutex
 	writers := []*graphLogWriter{
-		newGraphLogWriter("node-a", &terminal, &outputMu),
-		newGraphLogWriter("node-b", &terminal, &outputMu),
+		newGraphLogWriter("node-a", color.FgCyan, &terminal, &outputMu),
+		newGraphLogWriter("node-b", color.FgMagenta, &terminal, &outputMu),
 	}
 
 	var wg sync.WaitGroup
@@ -58,6 +58,22 @@ func TestGraphLogWritersSerializeConcurrentLines(t *testing.T) {
 	outputLines := strings.Split(strings.TrimSuffix(terminal.String(), "\n"), "\n")
 	require.Len(t, outputLines, linesPerNode*len(writers))
 	for _, line := range outputLines {
-		require.True(t, strings.HasPrefix(line, color.GreenString("[node-a]")+" > ") || strings.HasPrefix(line, color.GreenString("[node-b]")+" > "), "unexpected or interleaved output line: %q", line)
+		require.True(t,
+			strings.HasPrefix(line, color.New(color.FgCyan).Sprint("[node-a]")+" > ") ||
+				strings.HasPrefix(line, color.New(color.FgMagenta).Sprint("[node-b]")+" > "),
+			"unexpected or interleaved output line: %q", line)
 	}
+}
+
+func TestAssignGraphNodeColorsKeepsSingleNodeGreenAndSeparatesMultipleNodes(t *testing.T) {
+	singleNodeColors := assignGraphNodeColors([]string{"node-a", "node-a"})
+	require.Equal(t, color.FgGreen, singleNodeColors["node-a"])
+
+	colorsByNode := assignGraphNodeColors([]string{"node-a", "node-b", "node-c", "node-a"})
+	require.Len(t, colorsByNode, 3)
+	uniqueColors := make(map[color.Attribute]struct{}, len(colorsByNode))
+	for _, labelColor := range colorsByNode {
+		uniqueColors[labelColor] = struct{}{}
+	}
+	require.Len(t, uniqueColors, 3, "colors should be distinct when the palette has enough choices")
 }
