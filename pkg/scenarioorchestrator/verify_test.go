@@ -98,10 +98,13 @@ func TestLogVerifiedImage(t *testing.T) {
 
 	out := captureStderr(t, func() { logVerifiedImage(image, digest) })
 
-	for _, want := range []string{"signature verified", image, "🏃 running pinned digest", digest} {
+	for _, want := range []string{"signature verified", image, "🏃  running pinned digest", digest} {
 		if !strings.Contains(out, want) {
 			t.Errorf("confirmation log missing %q\ngot: %s", want, out)
 		}
+	}
+	if !strings.Contains(out, "\n🏃  running pinned digest ") {
+		t.Errorf("running indicator should align with the signature icon\ngot: %s", out)
 	}
 }
 
