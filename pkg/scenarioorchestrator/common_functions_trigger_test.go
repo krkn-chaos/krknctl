@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type graphRunOrchestratorStub struct {
 	mu          sync.Mutex
 	calls       []graphRunCall
 	triggerFail bool
+	writeOutput bool
 	started     chan string
 	release     chan struct{}
 	active      int
@@ -41,7 +43,12 @@ func (o *graphRunOrchestratorStub) Connect(string) (context.Context, error) {
 	return context.Background(), nil
 }
 
-func (o *graphRunOrchestratorStub) RunAttached(image, _ string, env map[string]string, _ bool, _ map[string]string, _ io.Writer, _ io.Writer, _ *chan *string, _ context.Context, registry *providermodels.RegistryV2, _ []string, _ *PodmanCreateOptions, _ bool) (*string, error) {
+func (o *graphRunOrchestratorStub) RunAttached(image, _ string, env map[string]string, _ bool, _ map[string]string, stdout io.Writer, _ io.Writer, _ *chan *string, _ context.Context, registry *providermodels.RegistryV2, _ []string, _ *PodmanCreateOptions, _ bool) (*string, error) {
+	if o.writeOutput {
+		if _, err := io.WriteString(stdout, "immediate scenario output\n"); err != nil {
+			return nil, err
+		}
+	}
 	copiedEnv := make(map[string]string, len(env))
 	for key, value := range env {
 		copiedEnv[key] = value
@@ -67,6 +74,89 @@ func (o *graphRunOrchestratorStub) RunAttached(image, _ string, env map[string]s
 	}
 	id := "mock-container"
 	return &id, nil
+}
+
+func TestCommonRunGraphPrintsStepHeaderBeforeStartingScenario(t *testing.T) {
+	t.Chdir(t.TempDir())
+	orchestrator := &graphRunOrchestratorStub{writeOutput: true}
+	scenarios := models.ScenarioSet{
+		"trigger-node": {Scenario: models.Scenario{NodeType: models.NodeTypeTrigger, Name: "trigger"}},
+	}
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStdout := os.Stdout
+	os.Stdout = stdoutWriter
+	messages := make(chan *models.GraphCommChannel, 4)
+
+	CommonRunGraph(
+		scenarios,
+		models.ResolvedGraph{{"trigger-node"}},
+		nil,
+		nil,
+		false,
+		messages,
+		orchestrator,
+		config.Config{QuayHost: "quay.io", QuayOrg: "krkn-chaos", QuayScenarioRegistry: "krkn-hub-multiarch"},
+		nil,
+		nil,
+		true,
+	)
+
+	if err := stdoutWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = previousStdout
+	output, err := io.ReadAll(stdoutReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stdoutReader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	headerIndex := strings.Index(string(output), "Running step 0 scenario(s): trigger-node\n")
+	logIndex := strings.Index(string(output), "[trigger-node] > immediate scenario output\n")
+	if headerIndex < 0 || logIndex < 0 || headerIndex >= logIndex {
+		t.Fatalf("step header must precede scenario output; got %q", string(output))
+	}
+}
+
+func TestCommonRunGraphKeepsResiliencyDiagnosticsOnStderr(t *testing.T) {
+	t.Chdir(t.TempDir())
+	orchestrator := &graphRunOrchestratorStub{}
+	scenarios := models.ScenarioSet{"node-a": {Scenario: models.Scenario{Name: "dummy", Image: "image:dummy"}}}
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousStdout, previousStderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = stdoutWriter, stderrWriter
+	messages := make(chan *models.GraphCommChannel, 4)
+
+	CommonRunGraph(scenarios, models.ResolvedGraph{{"node-a"}}, nil, nil, false, messages, orchestrator, config.Config{}, nil, nil, true)
+
+	_ = stdoutWriter.Close()
+	_ = stderrWriter.Close()
+	os.Stdout, os.Stderr = previousStdout, previousStderr
+	stdout, stdoutErr := io.ReadAll(stdoutReader)
+	stderr, stderrErr := io.ReadAll(stderrReader)
+	_ = stdoutReader.Close()
+	_ = stderrReader.Close()
+	if stdoutErr != nil || stderrErr != nil {
+		t.Fatalf("reading captured output failed: stdout=%v stderr=%v", stdoutErr, stderrErr)
+	}
+	if strings.Contains(string(stdout), "Failed to parse resiliency report") {
+		t.Fatalf("resiliency parse diagnostics should not appear on stdout: %q", string(stdout))
+	}
+	if !strings.Contains(string(stderr), "[node-a] > Failed to parse resiliency report") {
+		t.Fatalf("expected a node-labeled parse diagnostic on stderr, got %q", string(stderr))
+	}
 }
 
 func TestCommonRunGraphLimitsParallelismToResolvedLayerWidth(t *testing.T) {

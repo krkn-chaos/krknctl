@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/fatih/color"
@@ -227,18 +226,16 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 				(*scenarioOrchestrator).RunGraph(nodes, executionPlan, environment, volumes, false, commChannel, registrySettings, nil, runUnsigned)
 			}()
 
-			lastReportedLayer := -1
 			for {
 				c := <-commChannel
 				if c == nil {
 					break
 				} else {
-					if c.Layer != nil && *c.Layer != lastReportedLayer {
-						fmt.Printf("Running step %d scenario(s): %s\n", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
-						lastReportedLayer = *c.Layer
-					}
 					if c.Err != nil {
 						spinner.Stop()
+						if c.Layer == nil {
+							return fmt.Errorf("random graph execution setup failed: %w", c.Err)
+						}
 						var statErr *utils.ExitError
 						if errors.As(c.Err, &statErr) {
 							if c.ScenarioID != nil && c.ScenarioLogFile != nil && c.Layer != nil {

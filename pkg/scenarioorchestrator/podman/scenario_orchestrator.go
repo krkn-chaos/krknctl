@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"os/exec"
 
@@ -34,6 +35,18 @@ import (
 type ScenarioOrchestrator struct {
 	Config           config.Config
 	ContainerRuntime orchestratormodels.ContainerRuntime
+}
+
+var attachOutputStates sync.Map
+
+type attachOutputKey struct {
+	orchestrator *ScenarioOrchestrator
+	containerID  string
+}
+
+type attachOutputState struct {
+	done   chan struct{}
+	cancel context.CancelFunc
 }
 
 type ProgressMessage struct {
@@ -259,15 +272,46 @@ func (c *ScenarioOrchestrator) Attach(containerID *string,
 		err error
 	}
 	resultChannel := make(chan attachResult, 1)
+	attachCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	attachOutputStates.Store(key, &attachOutputState{done: done, cancel: cancel})
 	go func() {
-		resultChannel <- attachResult{err: containers.Attach(ctx, *containerID, nil, stdout, stderr, nil, options)}
+		defer close(done)
+		resultChannel <- attachResult{err: containers.Attach(attachCtx, *containerID, nil, stdout, stderr, nil, options)}
 	}()
 
 	select {
 	case result := <-resultChannel:
+		cancel()
+		attachOutputStates.Delete(key)
 		return false, result.err
 	case <-signalChannel:
 		return true, nil
+	}
+}
+
+// WaitForAttachOutput waits until Podman has stopped forwarding a container's
+// output, then releases the attach context before the graph flushes its logs.
+func (c *ScenarioOrchestrator) WaitForAttachOutput(containerID *string) {
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	if state, ok := attachOutputStates.Load(key); ok {
+		attachState := state.(*attachOutputState)
+		<-attachState.done
+		attachState.cancel()
+		attachOutputStates.Delete(key)
+	}
+}
+
+// StopAttachOutput cancels a live Podman log stream and waits for its copier to
+// stop. It is used when a user detaches from output without stopping the container.
+func (c *ScenarioOrchestrator) StopAttachOutput(containerID *string) {
+	key := attachOutputKey{orchestrator: c, containerID: *containerID}
+	if state, ok := attachOutputStates.Load(key); ok {
+		attachState := state.(*attachOutputState)
+		attachState.cancel()
+		<-attachState.done
+		attachOutputStates.Delete(key)
 	}
 }
 

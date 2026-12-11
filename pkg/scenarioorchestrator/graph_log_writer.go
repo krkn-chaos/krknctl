@@ -11,17 +11,19 @@ import (
 	"github.com/fatih/color"
 )
 
+const maxGraphLogLineBytes = 8 * 1024
+
 // graphLogWriter adds a node label to each complete line written to the
 // terminal. outputMu is shared by all node writers so concurrent scenarios
 // cannot interleave their output. The separate log file still receives the
 // original, unprefixed bytes.
 type graphLogWriter struct {
-	nodeID    string
+	nodeID     string
 	labelColor color.Attribute
-	output    io.Writer
-	outputMu  *sync.Mutex
-	mu        sync.Mutex
-	pending   []byte
+	output     io.Writer
+	outputMu   *sync.Mutex
+	mu         sync.Mutex
+	pending    []byte
 }
 
 func assignGraphNodeColors(nodeIDs []string) map[string]color.Attribute {
@@ -67,19 +69,48 @@ func (w *graphLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.pending = append(w.pending, p...)
-	for {
-		lineEnd := bytes.IndexByte(w.pending, '\n')
-		if lineEnd < 0 {
-			break
+	inputLen := len(p)
+	for len(p) > 0 {
+		if len(w.pending) == maxGraphLogLineBytes {
+			if p[0] == '\n' {
+				w.pending = append(w.pending, p[0])
+				p = p[1:]
+				if err := w.writePendingLine(); err != nil {
+					return inputLen - len(p), err
+				}
+				continue
+			}
+			if err := w.writePendingLine(); err != nil {
+				return inputLen - len(p), err
+			}
 		}
-		line := append([]byte(nil), w.pending[:lineEnd+1]...)
-		w.pending = w.pending[lineEnd+1:]
-		if err := w.writeLine(line); err != nil {
-			return len(p), err
+
+		lineEnd := bytes.IndexByte(p, '\n')
+		segmentLen := len(p)
+		endsLine := lineEnd >= 0
+		if endsLine {
+			segmentLen = lineEnd + 1
+		}
+
+		for segmentLen > 0 {
+			available := maxGraphLogLineBytes - len(w.pending)
+			take := min(segmentLen, available)
+			w.pending = append(w.pending, p[:take]...)
+			p = p[take:]
+			segmentLen -= take
+
+			if len(w.pending) == maxGraphLogLineBytes && (segmentLen > 0 || endsLine) {
+				if err := w.writePendingLine(); err != nil {
+					return inputLen - len(p), err
+				}
+			} else if endsLine && segmentLen == 0 {
+				if err := w.writePendingLine(); err != nil {
+					return inputLen - len(p), err
+				}
+			}
 		}
 	}
-	return len(p), nil
+	return inputLen, nil
 }
 
 func (w *graphLogWriter) Flush() error {
@@ -88,18 +119,31 @@ func (w *graphLogWriter) Flush() error {
 	if len(w.pending) == 0 {
 		return nil
 	}
-	line := append([]byte(nil), w.pending...)
-	w.pending = nil
-	return w.writeLine(line)
+	return w.writePendingLine()
 }
 
 func (w *graphLogWriter) writeLine(line []byte) error {
 	prefix := fmt.Sprintf("%s > ", color.New(w.labelColor).Sprintf("[%s]", w.nodeID))
+	record := make([]byte, 0, len(prefix)+len(line))
+	record = append(record, prefix...)
+	record = append(record, line...)
 	w.outputMu.Lock()
 	defer w.outputMu.Unlock()
-	if _, err := io.WriteString(w.output, prefix); err != nil {
+	n, err := w.output.Write(record)
+	if err == nil && n != len(record) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (w *graphLogWriter) writePendingLine() error {
+	line := append([]byte(nil), w.pending...)
+	if len(line) > 0 && line[len(line)-1] != '\n' {
+		line = append(line, '\n')
+	}
+	if err := w.writeLine(line); err != nil {
 		return err
 	}
-	_, err := w.output.Write(line)
-	return err
+	w.pending = nil
+	return nil
 }

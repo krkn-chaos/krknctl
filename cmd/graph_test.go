@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -50,6 +52,15 @@ type graphCommandOrchestrator struct {
 	active      int
 	maxActive   int
 	runGraphHit int
+	setupErr    error
+}
+
+func (o *graphCommandOrchestrator) GetContainerRuntimeSocket(*int) (*string, error) {
+	if o.setupErr != nil {
+		return nil, o.setupErr
+	}
+	socket := "unix:///tmp/krknctl-test.sock"
+	return &socket, nil
 }
 
 func (o *graphCommandOrchestrator) RunAttached(image, _ string, _ map[string]string, _ bool, _ map[string]string, _, _ io.Writer, _ *chan *string, _ context.Context, _ *providermodels.RegistryV2, _ []string, _ *scenarioorchestrator.PodmanCreateOptions, _ bool) (*string, error) {
@@ -90,7 +101,7 @@ func stringPointer(value string) *string {
 	return &value
 }
 
-func newGraphCommandTest(t *testing.T, invalidScenario string) (*graphCommandOrchestrator, error) {
+func newGraphCommandTest(t *testing.T, invalidScenario string, setupErrors ...error) (*graphCommandOrchestrator, error) {
 	t.Helper()
 	configValue := getConfig(t)
 	providerValue := graphCommandProvider{
@@ -106,6 +117,9 @@ func newGraphCommandTest(t *testing.T, invalidScenario string) (*graphCommandOrc
 	}
 
 	orchestrator := &graphCommandOrchestrator{}
+	if len(setupErrors) > 0 {
+		orchestrator.setupErr = setupErrors[0]
+	}
 	var orchestratorInterface scenarioorchestrator.ScenarioOrchestrator = orchestrator
 	command := NewGraphRunCommand(graphCommandProviderFactory{provider: providerValue}, &orchestratorInterface, configValue)
 	command.Flags().String("private-registry", "", "")
@@ -137,7 +151,19 @@ current-context: ""
 users: []
 `), 0600))
 	command.SetArgs([]string{graphFile, "--kubeconfig", kubeconfig})
-	return orchestrator, command.Execute()
+	done := make(chan error, 1)
+	go func() { done <- command.Execute() }()
+	select {
+	case err := <-done:
+		return orchestrator, err
+	case <-time.After(5 * time.Second):
+		return orchestrator, fmt.Errorf("graph command timed out")
+	}
+}
+
+func TestGraphRunCommandReturnsLayerlessSetupErrorsWithoutExitOnError(t *testing.T) {
+	_, err := newGraphCommandTest(t, "", errors.New("container runtime setup failed"))
+	require.ErrorContains(t, err, "graph execution setup failed: container runtime setup failed")
 }
 
 func TestGraphRunCommandPreservesValidationAndGraphWorkflow(t *testing.T) {

@@ -243,18 +243,16 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				(*scenarioOrchestrator).RunGraph(nodes, executionPlan, environment, volumes, false, commChannel, registrySettings, nil, runUnsigned)
 			}()
 
-			lastReportedLayer := -1
 			for {
 				c := <-commChannel
 				if c == nil {
 					break
 				} else {
-					if c.Layer != nil && *c.Layer != lastReportedLayer {
-						fmt.Printf("Running step %d scenario(s): %s\n", *c.Layer, strings.Join(executionPlan[*c.Layer], ", "))
-						lastReportedLayer = *c.Layer
-					}
 					if c.Err != nil {
 						spinner.Stop()
+						if c.Layer == nil {
+							return fmt.Errorf("graph execution setup failed: %w", c.Err)
+						}
 						var staterr *utils.ExitError
 						if errors.As(c.Err, &staterr) {
 							if c.ScenarioID != nil && c.ScenarioLogFile != nil && c.Layer != nil {

@@ -25,10 +25,60 @@ func TestGraphLogWriterPrefixesCompleteLinesAndKeepsRawLog(t *testing.T) {
 	_, err = tee.Write([]byte(" line\nsecond line\nlast line"))
 	require.NoError(t, err)
 	require.NoError(t, w.Flush())
+	_, err = fmt.Fprintln(w, "report diagnostic")
+	require.NoError(t, err)
 
 	prefix := color.New(color.FgBlue).Sprint("[node-a]") + " > "
-	require.Equal(t, prefix+"first line\n"+prefix+"second line\n"+prefix+"last line", terminal.String())
+	require.Equal(t, prefix+"first line\n"+prefix+"second line\n"+prefix+"last line\n"+prefix+"report diagnostic\n", terminal.String())
 	require.Equal(t, "first line\nsecond line\nlast line", logFile.String())
+}
+
+func TestGraphLogWriterBoundsLongLinesAndKeepsRawLog(t *testing.T) {
+	var terminal bytes.Buffer
+	var logFile bytes.Buffer
+	var outputMu sync.Mutex
+	w := newGraphLogWriter("node-long", color.FgCyan, &terminal, &outputMu)
+	tee := io.MultiWriter(&logFile, w)
+	line := strings.Repeat("x", maxGraphLogLineBytes*2+5)
+
+	for start := 0; start < len(line); start += 7 {
+		end := min(start+7, len(line))
+		_, err := tee.Write([]byte(line[start:end]))
+		require.NoError(t, err)
+	}
+	require.NoError(t, w.Flush())
+
+	parts := strings.Split(strings.TrimSuffix(terminal.String(), "\n"), "\n")
+	require.Len(t, parts, 3)
+	prefix := color.New(color.FgCyan).Sprint("[node-long]") + " > "
+	for i, part := range parts {
+		require.True(t, strings.HasPrefix(part, prefix), "continuation missing node label: %q", part)
+		payload := strings.TrimPrefix(part, prefix)
+		start := i * maxGraphLogLineBytes
+		expectedEnd := min(start+maxGraphLogLineBytes, len(line))
+		require.Equal(t, line[start:expectedEnd], payload)
+	}
+	require.Equal(t, line, logFile.String(), "the raw log should keep the original unwrapped bytes")
+}
+
+func TestGraphLogWriterWritesEachRecordInOneCall(t *testing.T) {
+	var outputMu sync.Mutex
+	output := &recordingGraphWriter{}
+	w := newGraphLogWriter("node-a", color.FgBlue, output, &outputMu)
+
+	_, err := w.Write([]byte("complete record\n"))
+	require.NoError(t, err)
+	require.Len(t, output.writes, 1)
+	require.Equal(t, color.New(color.FgBlue).Sprint("[node-a]")+" > complete record\n", string(output.writes[0]))
+}
+
+type recordingGraphWriter struct {
+	writes [][]byte
+}
+
+func (w *recordingGraphWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, append([]byte(nil), p...))
+	return len(p), nil
 }
 
 func TestGraphLogWritersSerializeConcurrentLines(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -48,6 +49,10 @@ func CommonRunGraph(
 	nodeColors := assignGraphNodeColors(graphNodeIDs)
 
 	for step, s := range resolvedGraph {
+		consoleMu.Lock()
+		_, _ = fmt.Fprintf(os.Stdout, "Running step %d scenario(s): %s\n", step, strings.Join(s, ", "))
+		consoleMu.Unlock()
+
 		var wg sync.WaitGroup
 		for _, scID := range s {
 			scCopy := scenarios[scID]
@@ -139,6 +144,7 @@ func CommonRunGraph(
 			scIDCopy := scID
 			filenameCopy := filename
 			consoleWriter := newGraphLogWriter(scIDCopy, nodeColors[scIDCopy], os.Stdout, &consoleMu)
+			stderrWriter := newGraphLogWriter(scIDCopy, nodeColors[scIDCopy], os.Stderr, &consoleMu)
 
 			commChannel <- &models.GraphCommChannel{Layer: &stepCopy, ScenarioID: &scIDCopy, ScenarioLogFile: &filenameCopy, Err: nil}
 			wg.Add(1)
@@ -177,12 +183,12 @@ func CommonRunGraph(
 							}
 							rep.ScenarioWeights[scenario.Name] = weight
 
-							fmt.Fprintf(consoleWriter, "Parsed resiliency report from %s\n", filenameVal)
+							fmt.Fprintf(stderrWriter, "Parsed resiliency report from %s\n", filenameVal)
 							reportsMu.Lock()
 							allReports = append(allReports, *rep)
 							reportsMu.Unlock()
 						} else {
-							fmt.Fprintf(consoleWriter, "Failed to parse resiliency report from %s: %v\n", filenameVal, parseErr)
+							fmt.Fprintf(stderrWriter, "Failed to parse resiliency report from %s: %v\n", filenameVal, parseErr)
 						}
 					}
 				}
@@ -241,6 +247,9 @@ func CommonRunAttached(image string, containerName string, env map[string]string
 		if err := c.Kill(containerID, ctx); err != nil {
 			return containerID, fmt.Errorf("failed to kill container: %w", err)
 		}
+		if waiter, ok := c.(interface{ WaitForAttachOutput(*string) }); ok {
+			waiter.WaitForAttachOutput(containerID)
+		}
 	}
 
 	containerStatus, err := c.InspectScenario(models.Container{ID: *containerID}, ctx)
@@ -265,6 +274,11 @@ func CommonAttachWait(containerID *string, stdout io.Writer, stderr io.Writer, c
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	interrupted, err := c.Attach(containerID, sigCh, stdout, stderr, ctx)
+	if err == nil && interrupted {
+		if stopper, ok := c.(interface{ StopAttachOutput(*string) }); ok {
+			stopper.StopAttachOutput(containerID)
+		}
+	}
 	return interrupted, err
 }
 
