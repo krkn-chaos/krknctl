@@ -4,13 +4,18 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/krkn-chaos/krknctl/pkg/backup"
+	"github.com/krkn-chaos/krknctl/pkg/backupstore"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -104,7 +109,7 @@ func TestOperatorBackupCommandAllowUnencryptedIgnoresEnvironmentPassphrase(t *te
 func TestOperatorRestoreCommand(t *testing.T) {
 	cmd := NewOperatorRestoreCommand()
 
-	assert.Equal(t, "restore <archive-path> <namespace>", cmd.Use)
+	assert.Equal(t, "restore <archive-path-or-url> <namespace>", cmd.Use)
 	assert.Contains(t, cmd.Long, "replaces existing operator-managed resources")
 
 	cmd.SetArgs([]string{"backup.tar.gz"})
@@ -144,6 +149,70 @@ func TestResolveOperatorKubeconfigRejectsConflictingFlags(t *testing.T) {
 	_, err := resolveOperatorKubeconfig("/tmp/config", true, "test")
 
 	assert.EqualError(t, err, "--kind and --kubeconfig cannot be used together")
+}
+
+func TestResolveBackupStoreHTTPUpload(t *testing.T) {
+	t.Setenv(backupstore.UploadURLEnv, "https://storage.example.test/backup.tar.gz")
+	cmd := &cobra.Command{}
+	cmd.Flags().String("upload-url", "", "upload URL")
+	cmd.Flags().String("s3-bucket", "", "S3 bucket")
+
+	store, err := resolveBackupStore(context.Background(), cmd)
+	if err != nil {
+		t.Fatalf("resolveBackupStore() error = %v", err)
+	}
+	if _, ok := store.(*backupstore.HTTPStore); !ok {
+		t.Fatalf("store type = %T, want *backupstore.HTTPStore", store)
+	}
+}
+
+func TestResolveBackupStoreRejectsHTTPAndS3Together(t *testing.T) {
+	cmd := &cobra.Command{}
+	cmd.Flags().String("upload-url", "https://storage.example.test/backup.tar.gz", "upload URL")
+	cmd.Flags().String("s3-bucket", "backup-bucket", "S3 bucket")
+
+	_, err := resolveBackupStore(context.Background(), cmd)
+	if err == nil || !strings.Contains(err.Error(), "cannot be used together") {
+		t.Fatalf("resolveBackupStore() error = %v, want conflict", err)
+	}
+}
+
+func TestResolveS3ConfigPreservesEnvironmentSettingsWhenFlagsOverride(t *testing.T) {
+	t.Setenv(backupstore.PrefixEnv, "env/prefix")
+	t.Setenv(backupstore.RegionEnv, "env-region")
+	t.Setenv(backupstore.EndpointEnv, "https://s3.example.test")
+	t.Setenv(backupstore.PathStyleEnv, "true")
+	t.Setenv(backupstore.PresignTTLEnv, "30m")
+	t.Setenv(backupstore.KMSKeyIDEnv, "env-key")
+
+	cmd := &cobra.Command{}
+	cmd.Flags().String("s3-prefix", "", "S3 prefix")
+	cmd.Flags().String("s3-region", "", "S3 region")
+	cmd.Flags().String("s3-endpoint", "", "S3 endpoint")
+	cmd.Flags().String("s3-kms-key-id", "", "S3 KMS key")
+	config, err := resolveS3Config("backup-bucket", cmd)
+	if err != nil {
+		t.Fatalf("resolveS3Config() error = %v", err)
+	}
+	if config.Prefix != "env/prefix" || config.Region != "env-region" || config.Endpoint != "https://s3.example.test" || config.KMSKeyID != "env-key" {
+		t.Fatalf("environment S3 settings were not preserved: %+v", config)
+	}
+	if !config.ForcePathStyle || config.PresignTTL != 30*time.Minute {
+		t.Fatalf("environment-only S3 settings were not preserved: %+v", config)
+	}
+}
+
+func TestResolveOperatorKubeconfigRejectsPathTraversal(t *testing.T) {
+	for _, name := range []string{"../evil", "foo/bar", `foo\bar`, "..", "a.b/c"} {
+		_, err := resolveOperatorKubeconfig("", true, name)
+		assert.Error(t, err, "expected error for cluster name %q", name)
+		assert.Contains(t, err.Error(), "invalid characters", "cluster name %q", name)
+	}
+}
+
+func TestResolveOperatorKubeconfigRejectsEmpty(t *testing.T) {
+	_, err := resolveOperatorKubeconfig("", true, "")
+	assert.EqualError(t, err, "cluster name must not be empty")
 }
 
 func newCommandTestDynamicClient(objects ...runtime.Object) dynamic.Interface {
