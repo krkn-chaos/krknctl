@@ -162,6 +162,8 @@ func Execute(providerFactory *factory.ProviderFactory, scenarioOrchestrator *sce
 	operatorBackupCmd.Flags().String("kubeconfig", "", "path to kubeconfig (defaults to ~/.kube/config)")
 	operatorBackupCmd.Flags().Bool("kind", false, "use the kubeconfig created for a KinD cluster")
 	operatorBackupCmd.Flags().String("cluster-name", "krkn-operator", "KinD cluster name used with --kind")
+	operatorBackupCmd.Flags().String("passphrase", "", "passphrase for the default encrypted archive (or set KRKNCTL_BACKUP_PASSPHRASE)")
+	operatorBackupCmd.Flags().Bool("allow-unencrypted", false, "explicitly allow a plaintext backup")
 	operatorBackupCmd.MarkFlagsMutuallyExclusive("kind", "kubeconfig")
 	operatorCmd.AddCommand(operatorBackupCmd)
 
@@ -169,6 +171,8 @@ func Execute(providerFactory *factory.ProviderFactory, scenarioOrchestrator *sce
 	operatorRestoreCmd.Flags().String("kubeconfig", "", "path to kubeconfig (defaults to ~/.kube/config)")
 	operatorRestoreCmd.Flags().Bool("kind", false, "use the kubeconfig created for a KinD cluster")
 	operatorRestoreCmd.Flags().String("cluster-name", "krkn-operator", "KinD cluster name used with --kind")
+	operatorRestoreCmd.Flags().String("passphrase", "", "passphrase for an encrypted archive (or set KRKNCTL_BACKUP_PASSPHRASE)")
+	operatorRestoreCmd.Flags().Bool("allow-unencrypted", false, "explicitly allow restoring a plaintext archive")
 	operatorRestoreCmd.MarkFlagsMutuallyExclusive("kind", "kubeconfig")
 	operatorCmd.AddCommand(operatorRestoreCmd)
 

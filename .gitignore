@@ -55,3 +55,7 @@ node_modules/
 # (matched by the Python `env/` rule) and the sigstore-go tuf `repository`
 # fixtures embedded via //go:embed. Missing any of these breaks the build.
 !vendor/**
+
+# Local backup archives and extracted backup contents
+/backups/
+/krkn-backup-tmp-*/
