@@ -145,6 +145,7 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 
 	backupCount := 0
 	var failures []string
+	var warnings []string
 	for _, spec := range resourceSpecs {
 		list, err := listResources(ctx, dynClient, namespace, spec)
 		if err != nil {
@@ -153,6 +154,21 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 		}
 		if len(list.Items) == 0 {
 			continue
+		}
+
+		if validator := backupItemValidator(spec.Filename); validator != nil {
+			var valid []unstructured.Unstructured
+			for _, item := range list.Items {
+				if err := validator(item); err != nil {
+					warnings = append(warnings, fmt.Sprintf("%s/%s: skipped (%v)", spec.Filename, item.GetName(), err))
+					continue
+				}
+				valid = append(valid, item)
+			}
+			list.Items = valid
+			if len(list.Items) == 0 {
+				continue
+			}
 		}
 
 		data, err := buildListJSONForSpec(spec, list)
@@ -165,6 +181,10 @@ func CreateBackup(ctx context.Context, dynClient dynamic.Interface, config Backu
 			continue
 		}
 		backupCount++
+	}
+
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", w)
 	}
 
 	if backupCount == 0 {
@@ -245,6 +265,14 @@ func validateBackupName(name string) error {
 		return fmt.Errorf("invalid backup name: must be a single file name")
 	}
 	return nil
+}
+
+// Backup is retained for compatibility with the original krknctl API.
+// It creates an unencrypted plaintext archive; use CreateBackup with
+// BackupConfig for encrypted backups.
+// Deprecated: use CreateBackup with BackupConfig.
+func Backup(ctx context.Context, dynClient dynamic.Interface, _ interface{}, namespace, outputDir string) (string, error) {
+	return CreateBackup(ctx, dynClient, BackupConfig{Namespace: namespace, OutputDir: outputDir, AllowUnencrypted: true})
 }
 
 func listResources(ctx context.Context, dynClient dynamic.Interface, namespace string, spec ResourceSpec) (*unstructured.UnstructuredList, error) {
@@ -340,6 +368,41 @@ func containsString(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+// backupItemValidator returns a validation function for items in the given
+// backup file, or nil if no item-level validation is needed. This ensures
+// that archived resources pass the same identity checks that restore requires.
+func backupItemValidator(filename string) func(unstructured.Unstructured) error {
+	switch filename {
+	case "workflow-configmaps.json":
+		return validateBackupWorkflow
+	case "report-configmaps.json":
+		return validateBackupReport
+	default:
+		return nil
+	}
+}
+
+func validateBackupWorkflow(obj unstructured.Unstructured) error {
+	if strings.TrimSpace(obj.GetAnnotations()["files.krkn.krkn-chaos.dev/workflow-name"]) == "" {
+		return fmt.Errorf("missing workflow-name annotation")
+	}
+	if strings.TrimSpace(obj.GetLabels()["files.krkn.krkn-chaos.dev/file-id"]) == "" {
+		return fmt.Errorf("missing file-id label")
+	}
+	return nil
+}
+
+func validateBackupReport(obj unstructured.Unstructured) error {
+	labels := obj.GetLabels()
+	if !strings.HasPrefix(obj.GetName(), "krkn-report-") {
+		return fmt.Errorf("name does not start with krkn-report-")
+	}
+	if strings.TrimSpace(labels["krkn-scenario-run"]) == "" {
+		return fmt.Errorf("missing krkn-scenario-run label")
+	}
+	return nil
 }
 
 // StripMetadata is retained for callers and tests that used the original

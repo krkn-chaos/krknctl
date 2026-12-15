@@ -57,8 +57,9 @@ var expectedArchiveGVKs = map[string]schema.GroupVersionKind{
 }
 
 const (
-	maxExtractFileSize     = 256 << 20
+	maxExtractFileSize     = 512 << 20
 	maxCumulativeExtracted = 1 << 30
+	maxExtractEntries      = 10_000
 
 	workflowConfigMapsFilename = "workflow-configmaps.json"
 	reportConfigMapsFilename   = "report-configmaps.json"
@@ -352,6 +353,14 @@ func RestoreBackup(ctx context.Context, dynClient dynamic.Interface, config Rest
 	return nil
 }
 
+// Restore is retained for compatibility with the original krknctl API.
+// It restores a plaintext archive without encryption validation; use
+// RestoreBackup with RestoreConfig for encrypted archive support.
+// Deprecated: use RestoreBackup with RestoreConfig.
+func Restore(ctx context.Context, dynClient dynamic.Interface, archivePath, namespace string) error {
+	return RestoreBackup(ctx, dynClient, RestoreConfig{BackupPath: archivePath, Namespace: namespace, AllowUnencrypted: true})
+}
+
 func validateRestoreObject(obj unstructured.Unstructured) error {
 	gvk := obj.GroupVersionKind()
 	if _, ok := allowedRestoreGVKs[gvk]; !ok {
@@ -457,6 +466,9 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 		delete(obj.Object, "status")
 	}
 
+	obj.SetOwnerReferences(nil)
+	obj.SetFinalizers(nil)
+
 	existing, getErr := resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
 	if getErr != nil && !apierrors.IsNotFound(getErr) {
 		return fmt.Errorf("failed to check existing resource %s/%s: %w", gvr.Resource, obj.GetName(), getErr)
@@ -468,6 +480,9 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 		}
 		obj = created
 	} else {
+		if isActiveRun(existing) {
+			return nil
+		}
 		obj.SetResourceVersion(existing.GetResourceVersion())
 		obj.SetUID(existing.GetUID())
 		updated, err := resource.Update(ctx, obj, metav1.UpdateOptions{})
@@ -869,6 +884,22 @@ func phaseOf(obj unstructured.Unstructured) string {
 	return phase
 }
 
+var terminalRunPhases = map[string]bool{
+	"Succeeded":       true,
+	"Failed":          true,
+	"PartiallyFailed": true,
+	"Completed":       true,
+	"Cancelled":       true,
+}
+
+func isActiveRun(obj *unstructured.Unstructured) bool {
+	kind := obj.GetKind()
+	if kind != "KrknScenarioRun" && kind != "KrknGraphRun" {
+		return false
+	}
+	return !terminalRunPhases[phaseOf(*obj)]
+}
+
 func readListFile(filePath string) ([]unstructured.Unstructured, error) {
 	backupRoot, err := os.OpenRoot(filepath.Dir(filePath))
 	if err != nil {
@@ -946,6 +977,10 @@ func extractTarGz(archivePath, destDir string) error {
 		if err != nil {
 			return fmt.Errorf("error reading tar: %w", err)
 		}
+		files++
+		if files > maxExtractEntries {
+			return fmt.Errorf("archive exceeds maximum entry count (%d)", maxExtractEntries)
+		}
 		relPath := filepath.Clean(filepath.FromSlash(header.Name))
 		if header.Name == "" || filepath.IsAbs(relPath) || relPath == "." || relPath == ".." || strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("invalid path in archive (path traversal detected): %s", header.Name)
@@ -975,7 +1010,6 @@ func extractTarGz(archivePath, destDir string) error {
 				return fmt.Errorf("file %s exceeds maximum allowed size", filepath.Base(relPath))
 			}
 			cumulative += written
-			files++
 			if cumulative > maxCumulativeExtracted {
 				return fmt.Errorf("archive exceeds maximum extracted size (1 GB), files=%d", files)
 			}
