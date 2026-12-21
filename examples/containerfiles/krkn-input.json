@@ -19,7 +19,7 @@
     "name":"cpu-percentage",
     "short_description":"Cpu percentage",
     "description":"Percentage of total cpu to be consumed",
-    "variable":"TOTAL_CHAOS_DURATION",
+    "variable":"NODE_CPU_PERCENTAGE",
     "type":"number",
     "required":"true"
   },
