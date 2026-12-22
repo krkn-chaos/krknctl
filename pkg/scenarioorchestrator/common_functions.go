@@ -181,7 +181,10 @@ func CommonRunGraph(
 							if rep.ScenarioWeights == nil {
 								rep.ScenarioWeights = make(map[string]float64)
 							}
-							rep.ScenarioWeights[scenario.Name] = weight
+							// Use the names from the report, since the scores are looked up by them.
+							for name := range rep.OverallReport.Scenarios {
+								rep.ScenarioWeights[name] = weight
+							}
 
 							fmt.Fprintf(stderrWriter, "Parsed resiliency report from %s\n", filenameVal)
 							reportsMu.Lock()
