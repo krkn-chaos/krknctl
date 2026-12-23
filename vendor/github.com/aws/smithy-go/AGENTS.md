@@ -169,3 +169,4 @@ Rules:
 
 For symbols, use `SmithyGoDependency.*.valueSymbol("Name")` or
 `SmithyGoDependency.*.pointableSymbol("Name")`.
+

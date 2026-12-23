@@ -25,3 +25,4 @@ before_install:
 
 script:
   - make go test -v ./...;
+
