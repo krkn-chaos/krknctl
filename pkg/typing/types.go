@@ -2,7 +2,6 @@
 package typing
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -93,7 +92,7 @@ func IsEnum(s string, separator string, allowedValues string) bool {
 
 func IsFile(f string) bool {
 	f = filepath.Clean(f)
-	if _, err := os.Stat(f); errors.Is(err, os.ErrNotExist) {
+	if info, err := os.Stat(f); err != nil || info.IsDir() {
 		return false
 	}
 

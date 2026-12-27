@@ -581,6 +581,10 @@ func TestFieldFile(t *testing.T) {
 	assert.NotNil(t, field.MountPath)
 	assert.Equal(t, "/test/mountpath", *field.MountPath)
 
+	dir := t.TempDir()
+	_, err = field.Validate(&dir)
+	assert.Error(t, err)
+
 	// not existent file
 	fileNameDoNotExist := "/tmp/donotexist"
 	_, err = field.Validate(&fileNameDoNotExist)
