@@ -182,10 +182,8 @@ func ValidateScenarioError(scenarioName string, err error) error {
 }
 
 func CheckFileExists(filePath string) bool {
-	if _, err := os.Stat(filePath); os.IsNotExist(err) {
-		return false
-	}
-	return true
+	info, err := os.Stat(filePath)
+	return err == nil && !info.IsDir()
 }
 
 func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCollectedFlags map[string]*string, skipDefault bool) (env *map[string]ParsedField, vol *map[string]string, err error) {

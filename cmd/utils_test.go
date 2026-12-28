@@ -205,7 +205,7 @@ func TestCheckFileExists(t *testing.T) {
 	assert.Nil(t, err)
 	assert.True(t, CheckFileExists("test.txt"))
 	assert.False(t, CheckFileExists("donotexist.txt"))
-
+	assert.False(t, CheckFileExists(t.TempDir()))
 }
 
 func TestParseFlags(t *testing.T) {
