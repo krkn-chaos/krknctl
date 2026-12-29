@@ -800,9 +800,12 @@ func TestRestore_KeepsOwnerThatIsNotInBackup(t *testing.T) {
 	report.SetLabels(map[string]string{"app": "krkn-operator", "component": "reports", "krkn-scenario-run": "run-one"})
 	objects := []runtime.Object{run, report}
 
-	owners, _ := restoreOwners(t, objects, objects)
+	runOwners, reportOwners := restoreOwners(t, objects, objects)
 
-	assert.Equal(t, []metav1.OwnerReference{aiRun}, owners)
+	assert.Equal(t, []metav1.OwnerReference{aiRun}, runOwners)
+	if assert.Len(t, reportOwners, 1) {
+		assert.Equal(t, run.GetUID(), reportOwners[0].UID)
+	}
 }
 
 func TestRestore_AppliesCloudCredentialsAndWorkflows(t *testing.T) {
