@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -742,6 +743,66 @@ func TestRestore_StripsOwnerReferencesAndFinalizers(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Empty(t, secret.GetOwnerReferences(), "ownerReferences should be stripped during restore")
 	assert.Empty(t, secret.GetFinalizers(), "finalizers should be stripped during restore")
+}
+
+// restoreOwners backs up the source objects, restores them over the destination
+// objects, and returns the owners of the scenario run and its report.
+func restoreOwners(t *testing.T, source, destination []runtime.Object) (run, report []metav1.OwnerReference) {
+	t.Helper()
+	ctx := context.Background()
+	archivePath, err := CreateBackup(ctx, newFakeDynamicClient(source...), BackupConfig{Namespace: "test-ns", OutputDir: t.TempDir(), AllowUnencrypted: true})
+	assert.NoError(t, err)
+
+	client := newFakeDynamicClient(destination...)
+	assert.NoError(t, RestoreBackup(ctx, client, RestoreConfig{Namespace: "test-ns", BackupPath: archivePath, AllowUnencrypted: true}))
+
+	runs := schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: "krknscenarioruns"}
+	restoredRun, err := client.Resource(runs).Namespace("test-ns").Get(ctx, "run-one", metav1.GetOptions{})
+	assert.NoError(t, err)
+	reports := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	restoredReport, err := client.Resource(reports).Namespace("test-ns").Get(ctx, "krkn-report-run-one", metav1.GetOptions{})
+	assert.NoError(t, err)
+	return restoredRun.GetOwnerReferences(), restoredReport.GetOwnerReferences()
+}
+
+func TestRestore_LinksRunAndReportToParent(t *testing.T) {
+	objects := func(graphUID, runUID types.UID) []runtime.Object {
+		status := map[string]interface{}{"status": map[string]interface{}{"phase": "Failed"}}
+		graph := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknGraphRun", "graph-one", "test-ns", status)
+		graph.SetUID(graphUID)
+		run := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "run-one", "test-ns", status)
+		run.SetUID(runUID)
+		run.SetLabels(map[string]string{"krkn.dev/graph-run": "graph-one"})
+		report := makeUnstructured("v1", "ConfigMap", "krkn-report-run-one", "test-ns", nil)
+		report.SetLabels(map[string]string{"app": "krkn-operator", "component": "reports", "krkn-scenario-run": "run-one"})
+		return []runtime.Object{graph, run, report}
+	}
+
+	run, report := restoreOwners(t, objects("old-graph", "old-run"), objects("new-graph", "new-run"))
+
+	if assert.Len(t, run, 1) {
+		assert.Equal(t, "KrknGraphRun", run[0].Kind)
+		assert.Equal(t, types.UID("new-graph"), run[0].UID)
+	}
+	if assert.Len(t, report, 1) {
+		assert.Equal(t, "KrknScenarioRun", report[0].Kind)
+		assert.Equal(t, types.UID("new-run"), report[0].UID)
+	}
+}
+
+func TestRestore_KeepsOwnerThatIsNotInBackup(t *testing.T) {
+	run := makeUnstructured("krkn.krkn-chaos.dev/v1alpha1", "KrknScenarioRun", "run-one", "test-ns", map[string]interface{}{
+		"status": map[string]interface{}{"phase": "Failed"},
+	})
+	aiRun := metav1.OwnerReference{APIVersion: "krkn.krkn-chaos.dev/v1alpha1", Kind: "KrknAIRun", Name: "ai-one", UID: "ai-uid"}
+	run.SetOwnerReferences([]metav1.OwnerReference{aiRun})
+	report := makeUnstructured("v1", "ConfigMap", "krkn-report-run-one", "test-ns", nil)
+	report.SetLabels(map[string]string{"app": "krkn-operator", "component": "reports", "krkn-scenario-run": "run-one"})
+	objects := []runtime.Object{run, report}
+
+	owners, _ := restoreOwners(t, objects, objects)
+
+	assert.Equal(t, []metav1.OwnerReference{aiRun}, owners)
 }
 
 func TestRestore_AppliesCloudCredentialsAndWorkflows(t *testing.T) {
