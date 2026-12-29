@@ -61,6 +61,14 @@ func TestNewQueryStatusCommand(t *testing.T) {
 	assert.NotNil(t, cmd)
 }
 
+func TestQueryStatusRejectsGraphDirectory(t *testing.T) {
+	orchestrator := getTestOrchestrator(t)
+	cmd := NewQueryStatusCommand(&orchestrator)
+	dir := t.TempDir()
+	cmd.Flags().String("graph", dir, "")
+	assert.EqualError(t, cmd.RunE(cmd, nil), "file `"+dir+"` is not a file or is not accessible")
+}
+
 func TestNewRandomCommand(t *testing.T) {
 	cmd := NewRandomCommand()
 	assert.NotNil(t, cmd)
