@@ -135,7 +135,7 @@ func NewQueryStatusCommand(scenarioOrchestrator *scenarioorchestrator.ScenarioOr
 			}
 
 			if !CheckFileExists(graphPath) {
-				return fmt.Errorf("graph file %s not found", graphPath)
+				return invalidFileError(graphPath)
 			}
 
 			err = resolveGraphFile(*scenarioOrchestrator, graphPath, conn)

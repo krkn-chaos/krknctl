@@ -186,6 +186,10 @@ func CheckFileExists(filePath string) bool {
 	return err == nil && !info.IsDir()
 }
 
+func invalidFileError(filePath string) error {
+	return fmt.Errorf("file `%s` is not a file or is not accessible", filePath)
+}
+
 func ParseFlags(scenarioDetail *models.ScenarioDetail, args []string, scenarioCollectedFlags map[string]*string, skipDefault bool) (env *map[string]ParsedField, vol *map[string]string, err error) {
 	environment := make(map[string]ParsedField)
 	volumes := make(map[string]string)

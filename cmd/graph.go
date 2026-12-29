@@ -73,7 +73,7 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				}
 				kubeconfig = *expandedConfig
 				if !CheckFileExists(kubeconfig) {
-					return fmt.Errorf("file %s does not exist", kubeconfig)
+					return invalidFileError(kubeconfig)
 				}
 			}
 			alertsProfile, err := cmd.Flags().GetString("alerts-profile")
@@ -87,7 +87,7 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				}
 				alertsProfile = *expandedProfile
 				if !CheckFileExists(alertsProfile) {
-					return fmt.Errorf("file %s does not exist", alertsProfile)
+					return invalidFileError(alertsProfile)
 				}
 			}
 			metricsProfile, err := cmd.Flags().GetString("metrics-profile")
@@ -101,7 +101,7 @@ func NewGraphRunCommand(factory scenarioProviderFactory, scenarioOrchestrator *s
 				}
 				metricsProfile = *expandedProfile
 				if !CheckFileExists(metricsProfile) {
-					return fmt.Errorf("file %s does not exist", metricsProfile)
+					return invalidFileError(metricsProfile)
 				}
 			}
 			exitOnerror, err := cmd.Flags().GetBool("exit-on-error")

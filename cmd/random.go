@@ -69,7 +69,7 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 				}
 				kubeconfig = *expandedConfig
 				if !CheckFileExists(kubeconfig) {
-					return fmt.Errorf("file %s does not exist", kubeconfig)
+					return invalidFileError(kubeconfig)
 				}
 			}
 			alertsProfile, err := cmd.Flags().GetString("alerts-profile")
@@ -83,7 +83,7 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 				}
 				alertsProfile = *expandedProfile
 				if !CheckFileExists(alertsProfile) {
-					return fmt.Errorf("file %s does not exist", alertsProfile)
+					return invalidFileError(alertsProfile)
 				}
 			}
 			metricsProfile, err := cmd.Flags().GetString("metrics-profile")
@@ -97,7 +97,7 @@ func NewRandomRunCommand(factory *providerfactory.ProviderFactory, scenarioOrche
 				}
 				metricsProfile = *expandedProfile
 				if !CheckFileExists(metricsProfile) {
-					return fmt.Errorf("file %s does not exist", metricsProfile)
+					return invalidFileError(metricsProfile)
 				}
 			}
 			maxParallel, err := cmd.Flags().GetInt("max-parallel")
@@ -344,7 +344,7 @@ func NewRandomScaffoldCommand(factory *providerfactory.ProviderFactory, config c
 					return err
 				}
 				if !CheckFileExists(*seedFilePath) {
-					return fmt.Errorf("file %s does not exist", seedFile)
+					return invalidFileError(seedFile)
 				}
 				seed = &provider.ScaffoldSeed{
 					NumberOfScenarios: numberOfScenarios,

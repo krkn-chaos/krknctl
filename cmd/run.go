@@ -221,7 +221,7 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 					return err
 				}
 				if !CheckFileExists(*expandedConfig) {
-					return fmt.Errorf("file %s does not exist", value)
+					return invalidFileError(value)
 				}
 				foundKubeconfig = expandedConfig
 			}
@@ -236,7 +236,7 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 					return err
 				}
 				if !CheckFileExists(*expandedProfile) {
-					return fmt.Errorf("file %s does not exist", *expandedProfile)
+					return invalidFileError(*expandedProfile)
 				}
 				foundAlertsProfile = expandedProfile
 			}
@@ -252,7 +252,7 @@ func NewRunCommand(factory *factory.ProviderFactory, scenarioOrchestrator *scena
 				}
 				if !CheckFileExists(*expandedProfile) {
 					spinner.Stop()
-					return fmt.Errorf("file %s does not exist", *expandedProfile)
+					return invalidFileError(*expandedProfile)
 				}
 				foundMetricsProfile = expandedProfile
 			}
