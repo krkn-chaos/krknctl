@@ -466,7 +466,11 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 		delete(obj.Object, "status")
 	}
 
-	obj.SetOwnerReferences(nil)
+	owners, err := findOwner(ctx, dynClient, namespace, obj)
+	if err != nil {
+		return err
+	}
+	obj.SetOwnerReferences(owners)
 	obj.SetFinalizers(nil)
 
 	existing, getErr := resource.Get(ctx, obj.GetName(), metav1.GetOptions{})
@@ -482,6 +486,10 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 	} else {
 		if isActiveRun(existing) {
 			return nil
+		}
+		if len(owners) == 0 {
+			// Keep an owner that is not part of the backup, such as a KrknAIRun.
+			obj.SetOwnerReferences(existing.GetOwnerReferences())
 		}
 		obj.SetResourceVersion(existing.GetResourceVersion())
 		obj.SetUID(existing.GetUID())
@@ -507,6 +515,31 @@ func applyResource(ctx context.Context, dynClient dynamic.Interface, namespace s
 	}
 
 	return nil
+}
+
+// findOwner returns the parent of a restored run or report, so that deleting the
+// parent also deletes it. The parent is found by label because the owner UID in
+// the archive is only valid in the source cluster. Parents are restored first.
+func findOwner(ctx context.Context, dynClient dynamic.Interface, namespace string, obj *unstructured.Unstructured) ([]metav1.OwnerReference, error) {
+	var kind, name string
+	switch obj.GetKind() {
+	case "KrknScenarioRun":
+		kind, name = "KrknGraphRun", obj.GetLabels()["krkn.dev/graph-run"]
+	case "ConfigMap":
+		kind, name = "KrknScenarioRun", obj.GetLabels()["krkn-scenario-run"]
+	}
+	if name == "" {
+		return nil, nil
+	}
+	gvr := schema.GroupVersionResource{Group: "krkn.krkn-chaos.dev", Version: "v1alpha1", Resource: resourceNameForKind(kind)}
+	parent, err := dynClient.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to find owner %s/%s: %w", kind, name, err)
+	}
+	return []metav1.OwnerReference{*metav1.NewControllerRef(parent, parent.GroupVersionKind())}, nil
 }
 
 // restoreRunStatus writes archived status against the latest object. The
