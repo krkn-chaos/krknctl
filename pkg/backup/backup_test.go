@@ -788,6 +788,11 @@ func TestRestore_LinksRunAndReportToParent(t *testing.T) {
 		assert.Equal(t, "KrknScenarioRun", report[0].Kind)
 		assert.Equal(t, types.UID("new-run"), report[0].UID)
 	}
+
+	// In an empty namespace, this only works if parents are restored first.
+	run, report = restoreOwners(t, objects("old-graph", "old-run"), nil)
+	assert.Len(t, run, 1)
+	assert.Len(t, report, 1)
 }
 
 func TestRestore_KeepsOwnerThatIsNotInBackup(t *testing.T) {
